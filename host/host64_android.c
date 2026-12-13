@@ -14,6 +14,7 @@
 #include <android/native_window_jni.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <jni.h>
 #include <limits.h>
 #include <pthread.h>
@@ -39,6 +40,21 @@ static void host64_log(const char *format, ...) {
 }
 #define HOST64_LOG(...) host64_log(__VA_ARGS__)
 #define HOST64_BEFORE_EXIT() usleep(300000)       /* the stderr forwarder is a thread */
+
+/* userdata/PORT_CRASH_FILE: why the game stopped, in one line, for a crash monitor in another process (the game's
+ * Java side reads it after the process is gone). Emptied at each start; "Clean exit" after ExitProcess(0). Plain
+ * open/write, so a signal handler can use it. */
+static char g_crash_path[1200];
+static void host64_record_stop(const char *text) {
+    if (!g_crash_path[0]) return;
+    int fd = open(g_crash_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    ssize_t written = write(fd, text, strlen(text));
+    if (written >= 0) written = write(fd, "\n", 1);
+    (void)written;
+    close(fd);
+}
+#define HOST64_RECORD_STOP(text) host64_record_stop(text)
 
 #include "host64_mem.c"
 #include "host64_pe.c"
@@ -208,6 +224,7 @@ static void on_fault(int sig, siginfo_t *info, void *ctx) {
     else
         snprintf(line, sizeof line, "[fault] signal %d code %d on a thread without a guest CPU, address %llx", sig, info->si_code, (unsigned long long)fa);
     host64_log("%s", line);
+    host64_record_stop(line);
     if (t && t->cpu) {                                          /* what the guest was doing: its registers and the words on top of its stack */
         const uint64_t *sp = (const uint64_t *)(uintptr_t)((uint64_t)(uintptr_t)recomp_guest_base + t->cpu->rsp);
         host64_log("[fault] rcx %llx rdx %llx r8 %llx rdi %llx rbx %llx", (unsigned long long)t->cpu->rcx, (unsigned long long)t->cpu->rdx,
@@ -297,6 +314,10 @@ JNIEXPORT jint JNICALL PORT_JNI(GameActivity, nativeStart)(JNIEnv *env, jclass t
     char log_path[1200];
     snprintf(log_path, sizeof log_path, "%s/%s", data_dir, PORT_LOG_FILE);
     g_log_file = fopen(log_path, "w");
+#ifdef PORT_CRASH_FILE
+    snprintf(g_crash_path, sizeof g_crash_path, "%s/%s", data_dir, PORT_CRASH_FILE);
+    close(open(g_crash_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644));
+#endif
     {   /* Diagnosis: userdata/env.txt, one KEY=VALUE per line ('#' comments), e.g. HOST64_TRACE_D3D=1 */
         char env_path[1200], line[1200];
         snprintf(env_path, sizeof env_path, "%s/env.txt", data_dir);

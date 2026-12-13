@@ -60,13 +60,24 @@ static void boot_on_trace(const char *dll, const char *name) {   /* only install
         (boot_trace_dll && !boot_strcmp_ci(dll, boot_trace_dll)))
         HOST64_LOG("[import] %s!%s\n", dll, name);
 }
+/* HOST64_RECORD_STOP(text): the entry may record why the game stopped where a crash monitor finds it. */
+#ifndef HOST64_RECORD_STOP
+#define HOST64_RECORD_STOP(text) ((void)0)
+#endif
 static void boot_on_fatal(const char *msg) {
     HOST64_LOG("[stop] %s\n[stop] after %llu imports\n", msg, (unsigned long long)void_dispatch64_imports());
+    HOST64_RECORD_STOP(msg);
     HOST64_BEFORE_EXIT();
     exit(2);
 }
 static void boot_on_exit_process(uint32_t code) {
     HOST64_LOG("[exit] ExitProcess(%u) after %llu imports\n", code, (unsigned long long)void_dispatch64_imports());
+    if (code == 0) HOST64_RECORD_STOP("Clean exit");
+    else {
+        char text[48];
+        snprintf(text, sizeof text, "ExitProcess(%u)", code);
+        HOST64_RECORD_STOP(text);
+    }
     HOST64_BEFORE_EXIT();
     exit((int)code);
 }
