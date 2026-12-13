@@ -6,6 +6,7 @@
  * folder of the game, one under the guest profile maps to the host's data folder, anything else is refused as
  * not found. Matching ignores case and treats / and \ alike, as Windows does. */
 #include "host64.h"
+#include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -441,7 +442,38 @@ static int is_bink_movie(const char *path) {
     size_t n = strlen(path);
     return n > 4 && (path[n - 4] == '.') && (path[n - 3] | 32) == 'b' && (path[n - 2] | 32) == 'i' && (path[n - 1] | 32) == 'k';
 }
+/* The launcher's "Skip the opening videos" (PORT_SKIP_INTRO "1"): the files the game names in port_game.h
+ * (PORT_HOST64_INTRO_FILES, leaf names separated by '|', such as a startup movie or the list of them) are reported
+ * missing when opened to read, so the game takes the path it has for a missing movie. Without the macro, or with
+ * the switch off, nothing is hidden. */
+#ifndef PORT_HOST64_INTRO_FILES
+#define PORT_HOST64_INTRO_FILES ""
+#endif
+static int intro_file(const char *path) {
+    const char *skip = getenv("PORT_SKIP_INTRO");
+    if (!skip || strcmp(skip, "1") || !PORT_HOST64_INTRO_FILES[0]) return 0;
+    const char *leaf = path;
+    for (const char *p = path; *p; p++) if (*p == '\\' || *p == '/') leaf = p + 1;
+    size_t n = strlen(leaf);
+    for (const char *item = PORT_HOST64_INTRO_FILES; *item; ) {
+        const char *end = strchr(item, '|');
+        size_t len = end ? (size_t)(end - item) : strlen(item);
+        if (len == n) {
+            size_t i = 0;
+            while (i < n && tolower((unsigned char)leaf[i]) == tolower((unsigned char)item[i])) i++;
+            if (i == n) return 1;
+        }
+        if (!end) break;
+        item = end + 1;
+    }
+    return 0;
+}
 static uint64_t create_file(const char *guest, uint32_t access, uint32_t disp) {
+    if (disp == 3 && !(access & 0x40000000u) && intro_file(guest)) {     /* OPEN_EXISTING, no GENERIC_WRITE */
+        f_error(ERR_FILE_NOT_FOUND);
+        if (getenv("HOST64_TRACE_FILES")) fprintf(stderr, "[file] open %s -> hidden (PORT_SKIP_INTRO)\n", guest);
+        return INVALID_HANDLE;
+    }
     if (is_bink_movie(guest) && getenv("HOST64_NO_BINK")) {
         f_error(ERR_FILE_NOT_FOUND);
         if (getenv("HOST64_TRACE_FILES")) fprintf(stderr, "[file] open %s -> hidden (HOST64_NO_BINK)\n", guest);
@@ -528,7 +560,7 @@ static void f_GetFileAttributesA(CPU *c) {
     char g[600], host[1500];
     if (!path_ansi(A0(c), g, sizeof g)) { f_error(ERR_FILE_NOT_FOUND); c->rax = 0xFFFFFFFFu; return; }
     if (above_roots(g)) { c->rax = 0x10u; return; }          /* FILE_ATTRIBUTE_DIRECTORY */
-    if (!map_path(g, host, sizeof host) || !exists(host)) { f_error(ERR_FILE_NOT_FOUND); c->rax = 0xFFFFFFFFu; return; }
+    if (!map_path(g, host, sizeof host) || !exists(host) || (intro_file(g) && !is_dir(host))) { f_error(ERR_FILE_NOT_FOUND); c->rax = 0xFFFFFFFFu; return; }
     c->rax = is_dir(host) ? 0x10u : 0x80u;
 }
 static void f_SetFileAttributesA(CPU *c) { c->rax = 1; }
