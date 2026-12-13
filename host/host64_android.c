@@ -349,6 +349,11 @@ JNIEXPORT jint JNICALL PORT_JNI(GameActivity, nativeStart)(JNIEnv *env, jclass t
         }
         if (f) fclose(f);
     }
+    {   /* The game's boot defaults (optional port_game_boot, weak): it runs after env.txt, so a value it sets with
+         * setenv(name, value, 0) yields to any env.txt line. */
+        extern void port_game_boot(void) __attribute__((weak));
+        if (port_game_boot) port_game_boot();
+    }
     int error = part_folder(game_dir, sizeof game_dir, "PORT_PART_GAME", PORT_GAME_STORAGE "/game");
     if (!error && getenv("PORT_PART_IMAGES")) error = part_folder(images_dir, sizeof images_dir, "PORT_PART_IMAGES", "");
     if (error) return error;
