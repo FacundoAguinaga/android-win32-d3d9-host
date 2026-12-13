@@ -228,6 +228,10 @@ COM_METHOD(surf, LockRect, 4)
     uint32_t flags = ARG(3);
     if (s->locked) return D3DERR_INVALIDCALL;
     if (!s->fmt) return D3DERR_INVALIDCALL;
+    /* A surface in the managed or system-memory pool drops D3DLOCK_READONLY, as a buffer lock does: Windows hands
+     * such a surface's own memory to the lock, so a game that fills one under a read-only lock (copying a stored
+     * image into a fresh texture, say) still gets its pixels. The DXVK bridges do the same. */
+    if (s->pool == D3DPOOL_MANAGED || s->pool == D3DPOOL_SYSTEMMEM) flags &= ~(uint32_t)D3DLOCK_READONLY;
 
     int persistent;
     gva_t mem = surface_storage(s, &persistent);
@@ -1052,6 +1056,10 @@ COM_METHOD(buf, Lock, 5)
     d3d_buffer *b = BUF;
     uint32_t offset = ARG(1), size = ARG(2), flags = ARG(4);
     gva_t out = ARGP(3);
+    /* D3DLOCK_READONLY is a promise games break: a buffer can be filled through read-only locks (static world
+     * meshes were), and on Windows the writes land, since the lock hands over the buffer's own memory. So a
+     * read-only lock is treated as a writing one, and its bytes are uploaded; the DXVK bridges do the same. */
+    flags &= ~(uint32_t)D3DLOCK_READONLY;
     if (offset > b->size) return D3DERR_INVALIDCALL;
 
     if (!size || size > b->size - offset) size = b->size - offset;
