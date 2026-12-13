@@ -940,7 +940,12 @@ static void com_thunk(CPU *c) {
     else c->rax = (uint32_t)r;
 }
 
-static void d_Direct3DCreate9(CPU *c) { c->rax = void_dxvk64_native_create9((uint32_t)A0(c)); }
+static void d_Direct3DCreate9(CPU *c) {
+    const char *renderer = getenv("VOID_RENDERER");
+    if (renderer && !strcmp(renderer, "gles")) c->rax = void_d3d9gl64_create9(c, (uint32_t)A0(c));
+    else c->rax = void_dxvk64_native_create9((uint32_t)A0(c));
+}
+
 
 void void_d3d9_64_register(void) {
     if (g_registered) return;

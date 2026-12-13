@@ -46,7 +46,7 @@ static void apply_swizzle(GLenum target, const d3d_format *f, uint32_t usage)
 /* ================================================================ surfaces */
 static void_com_class surface_class;
 
-uint32_t d3d_wrap_surface(d3d_surface *s) { return s->com.guest; }
+gva_t d3d_wrap_surface(d3d_surface *s) { return s->com.guest; }
 
 /* Objects the render thread may still reach through recorded calls (its
  * device's state, a draw not run yet) are freed there, after those calls; the
@@ -120,13 +120,13 @@ void_com_object *d3d_surface_owner(d3d_surface *s) { return refcount_owner(s); }
 COM_METHOD(surf, QueryInterface, 3)
 {
     d3d_surface *s = (d3d_surface *)void_com_host(THIS_);
-    if (void_guid_equal(ARG(1), IID_IDirect3DSurface9) || void_guid_equal(ARG(1), IID_IDirect3DResource9) ||
-        void_guid_equal(ARG(1), IID_IUnknown)) {
+    if (void_guid_equal(ARGP(1), IID_IDirect3DSurface9) || void_guid_equal(ARGP(1), IID_IDirect3DResource9) ||
+        void_guid_equal(ARGP(1), IID_IUnknown)) {
         void_com_addref(refcount_owner(s));
-        MEM32(ARG(2)) = THIS_;
+        GSTORE_PTR(ARGP(2), THIS_);
         return 0;
     }
-    MEM32(ARG(2)) = 0;
+    GSTORE_PTR(ARGP(2), 0);
     return E_NOINTERFACE_;
 }
 COM_METHOD(surf, AddRef, 1) { return void_com_addref(refcount_owner((d3d_surface *)void_com_host(THIS_))); }
@@ -135,7 +135,7 @@ COM_METHOD(surf, GetDevice, 2)
 {
     d3d_surface *s = (d3d_surface *)void_com_host(THIS_);
     void_com_addref(&s->dev->com);
-    MEM32(ARG(1)) = s->dev->com.guest;
+    GSTORE_PTR(ARGP(1), s->dev->com.guest);
     return D3D_OK;
 }
 COM_METHOD(surf, SetPrivateData, 5) { return D3D_OK; }
@@ -150,17 +150,17 @@ COM_METHOD(surf, GetContainer, 3)
     d3d_surface *s = (d3d_surface *)void_com_host(THIS_);
     if (s->container) {
         void_com_addref(&s->container->com);
-        MEM32(ARG(2)) = s->container->com.guest;
+        GSTORE_PTR(ARGP(2), s->container->com.guest);
     } else {
         void_com_addref(&s->dev->com);
-        MEM32(ARG(2)) = s->dev->com.guest;
+        GSTORE_PTR(ARGP(2), s->dev->com.guest);
     }
     return D3D_OK;
 }
 COM_METHOD(surf, GetDesc, 2)
 {
     d3d_surface *s = (d3d_surface *)void_com_host(THIS_);
-    uint32_t d = ARG(1);
+    gva_t d = ARGP(1);
     MEM32(d) = s->format; MEM32(d + 4) = D3DRTYPE_SURFACE; MEM32(d + 8) = s->usage; MEM32(d + 12) = s->pool;
     MEM32(d + 16) = s->multisample; MEM32(d + 20) = 0; MEM32(d + 24) = s->width; MEM32(d + 28) = s->height;
     return D3D_OK;
@@ -168,7 +168,7 @@ COM_METHOD(surf, GetDesc, 2)
 
 /* Guest storage that backs a lock: persistent for SYSTEMMEM/SCRATCH and
  * MANAGED textures (D3D keeps their system copy too), temporary otherwise. */
-static uint32_t surface_storage(d3d_surface *s, int *persistent)
+static gva_t surface_storage(d3d_surface *s, int *persistent)
 {
     *persistent = 1;
     if (s->sysmem) return s->sysmem;
@@ -224,11 +224,13 @@ static void texture_set_storage(d3d_texture *t, const d3d_native_format *native)
 COM_METHOD(surf, LockRect, 4)
 {
     d3d_surface *s = (d3d_surface *)void_com_host(THIS_);
-    uint32_t out = ARG(1), rect = ARG(2), flags = ARG(3);
+    gva_t out = ARGP(1), rect = ARGP(2);
+    uint32_t flags = ARG(3);
     if (s->locked) return D3DERR_INVALIDCALL;
     if (!s->fmt) return D3DERR_INVALIDCALL;
+
     int persistent;
-    uint32_t mem = surface_storage(s, &persistent);
+    gva_t mem = surface_storage(s, &persistent);
     s->lock_mem = mem;
     s->lock_flags = flags;
     s->locked = persistent ? 1 : 2;
@@ -245,8 +247,8 @@ COM_METHOD(surf, LockRect, 4)
         d3d_gl_read_surface(s, mem, s->pitch);      /* reading a GPU-only surface */
     uint32_t offset = s->fmt->block_bytes ? (y / 4) * s->pitch + (x / 4) * s->fmt->block_bytes
                                           : y * s->pitch + x * (s->fmt->bits / 8);
-    MEM32(out) = s->pitch;
-    MEM32(out + 4) = mem + offset;
+    MEM32(out) = s->pitch;                            /* D3DLOCKED_RECT: Pitch, then pBits pointer-aligned */
+    GSTORE_PTR(out + GUEST_PTR_BYTES, mem + offset);
     return D3D_OK;
 }
 
@@ -269,7 +271,7 @@ static void run_surface_upload(void *args)
 
 /* Upload rect (x0, y0, x1, y1) of guest-layout data `mem` laid out like the
  * whole surface (s->pitch). Block formats widen the rect to whole blocks. */
-static void surface_upload_rect(d3d_surface *s, uint32_t mem, const uint32_t *rect)
+static void surface_upload_rect(d3d_surface *s, gva_t mem, const uint32_t *rect)
 {
     uint32_t x0 = rect[0], y0 = rect[1], x1 = rect[2], y1 = rect[3];
     if (s->fmt->block_bytes) {
@@ -307,7 +309,7 @@ int d3d_surface_read_rgba(d3d_surface *s, const uint32_t *rect, float *out)
 {
     if (!s->fmt) return 0;
     uint32_t w = rect[2] - rect[0], h = rect[3] - rect[1];
-    uint32_t mem = s->sysmem;
+    gva_t mem = s->sysmem;
     if (!mem && s->container && s->container->sysmem)
         mem = s->container->sysmem[s->face * s->container->levels + s->level];
     if (!mem) return d3d_gl_read_rgba(s, rect, out);
@@ -334,7 +336,7 @@ int d3d_surface_write_rgba(d3d_surface *s, const uint32_t *rect, const float *rg
 {
     if (!s->fmt || s->fmt->block_bytes || s->fmt->depth) return 0;
     uint32_t w = rect[2] - rect[0], h = rect[3] - rect[1], bpp = s->fmt->bits / 8;
-    uint32_t mem = s->sysmem;
+    gva_t mem = s->sysmem;
     if (!mem && s->container && s->container->sysmem) {
         uint32_t index = s->face * s->container->levels + s->level;
         if (!s->container->sysmem[index])
@@ -452,7 +454,7 @@ d3d_texture *d3d_texture_new(d3d_device *dev, uint32_t rtype, uint32_t w, uint32
     t->autogen_filter = 2;
     t->surfaces = (d3d_surface **)calloc((size_t)t->faces * levels, sizeof *t->surfaces);
     if (pool == D3DPOOL_MANAGED || pool == D3DPOOL_SYSTEMMEM || pool == D3DPOOL_SCRATCH)
-        t->sysmem = (uint32_t *)calloc((size_t)t->faces * levels, sizeof *t->sysmem);
+        t->sysmem = (gva_t *)calloc((size_t)t->faces * levels, sizeof *t->sysmem);
     if (pool != D3DPOOL_SYSTEMMEM && pool != D3DPOOL_SCRATCH && f->internal) {
         TEX_RT(t)->has_gl = 1;
         d3d_rt_call(run_texture_create, &t, sizeof t);
@@ -527,15 +529,15 @@ void d3d_texture_upload_native(d3d_texture *t, uint32_t face, uint32_t level, co
     record_native_upload(t, face, level, w, h, data, size);
 }
 
-uint32_t d3d_wrap_texture(d3d_texture *t)
+gva_t d3d_wrap_texture(d3d_texture *t)
 {
     void_com_class *cls = t->rtype == D3DRTYPE_CUBETEXTURE ? &cube_class : t->rtype == D3DRTYPE_VOLUMETEXTURE ? &volume_class : &texture_class;
-    uint32_t guest = void_com_wrap(&t->com, cls, 0);
+    gva_t guest = void_com_wrap(&t->com, cls, 0);
     t->com.destroy = texture_destroy;
     return guest;
 }
 
-uint32_t d3d_texture_surface(d3d_texture *t, uint32_t face, uint32_t level)
+gva_t d3d_texture_surface(d3d_texture *t, uint32_t face, uint32_t level)
 {
     if (level >= t->levels || face >= (uint32_t)t->faces) return 0;
     uint32_t index = face * t->levels + level;
@@ -657,19 +659,19 @@ COM_METHOD(tex, QueryInterface, 3)
      * 2D, cube and volume textures apart with these queries. */
     const uint8_t *own = t->rtype == D3DRTYPE_CUBETEXTURE ? IID_IDirect3DCubeTexture9
                        : t->rtype == D3DRTYPE_VOLUMETEXTURE ? IID_IDirect3DVolumeTexture9 : IID_IDirect3DTexture9;
-    if (void_guid_equal(ARG(1), own) ||
-        void_guid_equal(ARG(1), IID_IDirect3DBaseTexture9) || void_guid_equal(ARG(1), IID_IDirect3DResource9) ||
-        void_guid_equal(ARG(1), IID_IUnknown)) {
+    if (void_guid_equal(ARGP(1), own) ||
+        void_guid_equal(ARGP(1), IID_IDirect3DBaseTexture9) || void_guid_equal(ARGP(1), IID_IDirect3DResource9) ||
+        void_guid_equal(ARGP(1), IID_IUnknown)) {
         void_com_addref(&t->com);
-        MEM32(ARG(2)) = THIS_;
+        GSTORE_PTR(ARGP(2), THIS_);
         return 0;
     }
-    MEM32(ARG(2)) = 0;
+    GSTORE_PTR(ARGP(2), 0);
     return E_NOINTERFACE_;
 }
 COM_METHOD(tex, AddRef, 1) { return void_com_addref(&TEX->com); }
 COM_METHOD(tex, Release, 1) { return void_com_release(&TEX->com); }
-COM_METHOD(tex, GetDevice, 2) { d3d_texture *t = TEX; void_com_addref(&t->dev->com); MEM32(ARG(1)) = t->dev->com.guest; return D3D_OK; }
+COM_METHOD(tex, GetDevice, 2) { d3d_texture *t = TEX; void_com_addref(&t->dev->com); GSTORE_PTR(ARGP(1), t->dev->com.guest); return D3D_OK; }
 COM_METHOD(tex, SetPrivateData, 5) { return D3D_OK; }
 COM_METHOD(tex, GetPrivateData, 4) { return D3DERR_NOTFOUND; }
 COM_METHOD(tex, FreePrivateData, 2) { return D3D_OK; }
@@ -691,7 +693,7 @@ COM_METHOD(tex, SetAutoGenFilterType, 2) { TEX->autogen_filter = ARG(1); return 
 COM_METHOD(tex, GetAutoGenFilterType, 1) { return TEX->autogen_filter; }
 COM_METHOD(tex, GenerateMipSubLevels, 1) { d3d_generate_mips(TEX); return 0; }
 
-static uint32_t level_desc(d3d_texture *t, uint32_t level, uint32_t out)
+static uint32_t level_desc(d3d_texture *t, uint32_t level, gva_t out)
 {
     if (level >= t->levels) return D3DERR_INVALIDCALL;
     uint32_t w, h;
@@ -701,37 +703,42 @@ static uint32_t level_desc(d3d_texture *t, uint32_t level, uint32_t out)
     return D3D_OK;
 }
 
-COM_METHOD(tex, GetLevelDesc, 3) { return level_desc(TEX, ARG(1), ARG(2)); }
+COM_METHOD(tex, GetLevelDesc, 3) { return level_desc(TEX, ARG(1), ARGP(2)); }
 COM_METHOD(tex, GetSurfaceLevel, 3)
 {
     d3d_texture *t = TEX;
-    uint32_t s = d3d_texture_surface(t, 0, ARG(1));
+    gva_t s = d3d_texture_surface(t, 0, ARG(1));
     if (!s) return D3DERR_INVALIDCALL;
     void_com_addref(&t->com);
-    MEM32(ARG(2)) = s;
+    GSTORE_PTR(ARGP(2), s);
     return D3D_OK;
 }
 
 /* LockRect on the texture is LockRect on its level surface. */
-static uint32_t surface_call(uint32_t surface_guest, int method, int nargs, const uint32_t *args)
+static uint32_t surface_call(gva_t surface_guest, int method, int nargs, const gva_t *args)
 {
-    uint32_t call_args[4];
+    gva_t call_args[4];
     call_args[0] = surface_guest;
     for (int i = 0; i < nargs; ++i) call_args[i + 1] = args[i];
+#ifdef VOID_D3D9_HOST64
+    gva_t vt = MEM64(surface_guest);
+    return d3d_call_guest(MEM64(vt + 8u * (uint32_t)method), nargs + 1, call_args);
+#else
     uint32_t vt = MEM32(surface_guest);
-    return void_call_guest(MEM32(vt + 4u * (uint32_t)method), nargs + 1, call_args, 1);
+    return d3d_call_guest(MEM32(vt + 4u * (uint32_t)method), nargs + 1, call_args);
+#endif
 }
 
 COM_METHOD(tex, LockRect, 5)
 {
-    uint32_t s = d3d_texture_surface(TEX, 0, ARG(1));
+    gva_t s = d3d_texture_surface(TEX, 0, ARG(1));
     if (!s) return D3DERR_INVALIDCALL;
-    uint32_t args[3] = { ARG(2), ARG(3), ARG(4) };
+    gva_t args[3] = { ARGP(2), ARGP(3), ARG(4) };
     return surface_call(s, 13, 3, args);
 }
 COM_METHOD(tex, UnlockRect, 2)
 {
-    uint32_t s = d3d_texture_surface(TEX, 0, ARG(1));
+    gva_t s = d3d_texture_surface(TEX, 0, ARG(1));
     if (!s) return D3DERR_INVALIDCALL;
     return surface_call(s, 14, 0, NULL);
 }
@@ -748,22 +755,22 @@ static void_com_class texture_class = { "IDirect3DTexture9", 22, texture_methods
 COM_METHOD(cube, GetCubeMapSurface, 4)
 {
     d3d_texture *t = TEX;
-    uint32_t s = d3d_texture_surface(t, ARG(1), ARG(2));
+    gva_t s = d3d_texture_surface(t, ARG(1), ARG(2));
     if (!s) return D3DERR_INVALIDCALL;
     void_com_addref(&t->com);
-    MEM32(ARG(3)) = s;
+    GSTORE_PTR(ARGP(3), s);
     return D3D_OK;
 }
 COM_METHOD(cube, LockRect, 6)
 {
-    uint32_t s = d3d_texture_surface(TEX, ARG(1), ARG(2));
+    gva_t s = d3d_texture_surface(TEX, ARG(1), ARG(2));
     if (!s) return D3DERR_INVALIDCALL;
-    uint32_t args[3] = { ARG(3), ARG(4), ARG(5) };
+    gva_t args[3] = { ARGP(3), ARGP(4), ARG(5) };
     return surface_call(s, 13, 3, args);
 }
 COM_METHOD(cube, UnlockRect, 3)
 {
-    uint32_t s = d3d_texture_surface(TEX, ARG(1), ARG(2));
+    gva_t s = d3d_texture_surface(TEX, ARG(1), ARG(2));
     if (!s) return D3DERR_INVALIDCALL;
     return surface_call(s, 14, 0, NULL);
 }
@@ -790,7 +797,7 @@ static const void_fn volume_methods[] = {
 static void_com_class volume_class = { "IDirect3DVolumeTexture9", 22, volume_methods, 0 };
 
 /* UpdateSurface / UpdateTexture: system memory -> default pool. */
-void d3d_update_surface(d3d_surface *src, uint32_t src_rect, d3d_surface *dst, uint32_t dst_point)
+void d3d_update_surface(d3d_surface *src, gva_t src_rect, d3d_surface *dst, gva_t dst_point)
 {
     if (!src->sysmem) { void_log("[d3d9] UpdateSurface from a non-system surface"); return; }
     if (src_rect || dst_point) void_log("[d3d9] UpdateSurface with rectangles: whole surface copied");
@@ -805,7 +812,7 @@ void d3d_update_texture(d3d_texture *src, d3d_texture *dst)
     if (src->fmt->block_bytes && dst->fmt == src->fmt) texture_set_storage(dst, src->native);
     for (int f = 0; f < src->faces; ++f) {
         for (uint32_t l = 0; l < src->levels && l < dst->levels; ++l) {
-            uint32_t mem = src->sysmem[f * (int)src->levels + (int)l];
+            gva_t mem = src->sysmem[f * (int)src->levels + (int)l];
             if (!mem) continue;
             uint32_t w, h;
             level_dims(src->width, src->height, l, &w, &h);
@@ -824,12 +831,12 @@ static void_com_class vbuffer_class, ibuffer_class;
  * have run, and NOOVERWRITE promises not to touch what they read. Copies the
  * render thread may still read are retired, then freed (or reused) once it is
  * past them. */
-typedef struct { uint32_t shadow, size; uint64_t at; } retired_shadow;
+typedef struct { gva_t shadow; uint32_t size; uint64_t at; } retired_shadow;
 static retired_shadow *retired;
 static uint32_t retired_count, retired_cap;
 static uint64_t shadow_renames, shadow_waits;
 
-static void shadow_retire(uint32_t shadow, uint32_t size, uint64_t at)
+static void shadow_retire(gva_t shadow, uint32_t size, uint64_t at)
 {
     if (d3d_rt_reached(at)) { void_gfree(shadow); return; }
     if (retired_count == retired_cap) {
@@ -842,9 +849,9 @@ static void shadow_retire(uint32_t shadow, uint32_t size, uint64_t at)
 }
 
 /* Frees the retired copies the render thread is past; returns one of `size` for reuse, if asked. */
-static uint32_t shadow_collect(uint32_t size)
+static gva_t shadow_collect(uint32_t size)
 {
-    uint32_t reuse = 0;
+    gva_t reuse = 0;
     for (uint32_t i = 0; i < retired_count;) {
         if (!d3d_rt_reached(retired[i].at)) { ++i; continue; }
         if (!reuse && size && retired[i].size == size) reuse = retired[i].shadow;
@@ -865,7 +872,8 @@ static void run_buffer_free(void *args)
 static void buffer_destroy(void_com_object *o)
 {
     d3d_buffer *b = (d3d_buffer *)o;
-    uint32_t shadow = b->shadow, size = b->size;
+    gva_t shadow = b->shadow;
+    uint32_t size = b->size;
     d3d_rt_call(run_buffer_free, &b, sizeof b);
     if (shadow) shadow_retire(shadow, size, d3d_rt_position());
     shadow_collect(0);
@@ -880,7 +888,7 @@ static void run_buffer_create(void *args)
     glBufferData(GL_COPY_WRITE_BUFFER, b->size, NULL, (b->usage & D3DUSAGE_DYNAMIC) ? GL_DYNAMIC_DRAW : GL_STATIC_DRAW);
 }
 
-uint32_t d3d_buffer_create(d3d_device *dev, int index, uint32_t length, uint32_t usage, uint32_t format, uint32_t pool)
+gva_t d3d_buffer_create(d3d_device *dev, int index, uint32_t length, uint32_t usage, uint32_t format, uint32_t pool)
 {
     if (!length) return 0;
     d3d_buffer *b = (d3d_buffer *)calloc(1, sizeof(d3d_buffer_rt));
@@ -890,7 +898,8 @@ uint32_t d3d_buffer_create(d3d_device *dev, int index, uint32_t length, uint32_t
     BUF_RT(b)->rt_shadow = b->shadow;
     b->dirty_lo = 0xFFFFFFFFu;
     d3d_rt_call(run_buffer_create, &b, sizeof b);
-    uint32_t guest = void_com_wrap(&b->com, index ? &ibuffer_class : &vbuffer_class, 0);
+    gva_t guest = void_com_wrap(&b->com, index ? &ibuffer_class : &vbuffer_class, 0);
+
     b->com.destroy = buffer_destroy;
     return guest;
 }
@@ -986,16 +995,16 @@ void d3d_buffer_flush_range(d3d_buffer *b, uint32_t lo, uint32_t hi)
 COM_METHOD(buf, QueryInterface, 3)
 {
     d3d_buffer *b = BUF;
-    if (void_guid_equal(ARG(1), b->index ? IID_IDirect3DIndexBuffer9 : IID_IDirect3DVertexBuffer9) ||
-        void_guid_equal(ARG(1), IID_IDirect3DResource9) || void_guid_equal(ARG(1), IID_IUnknown)) {
-        void_com_addref(&b->com); MEM32(ARG(2)) = THIS_; return 0;
+    if (void_guid_equal(ARGP(1), b->index ? IID_IDirect3DIndexBuffer9 : IID_IDirect3DVertexBuffer9) ||
+        void_guid_equal(ARGP(1), IID_IDirect3DResource9) || void_guid_equal(ARGP(1), IID_IUnknown)) {
+        void_com_addref(&b->com); GSTORE_PTR(ARGP(2), THIS_); return 0;
     }
-    MEM32(ARG(2)) = 0;
+    GSTORE_PTR(ARGP(2), 0);
     return E_NOINTERFACE_;
 }
 COM_METHOD(buf, AddRef, 1) { return void_com_addref(&BUF->com); }
 COM_METHOD(buf, Release, 1) { return void_com_release(&BUF->com); }
-COM_METHOD(buf, GetDevice, 2) { d3d_buffer *b = BUF; void_com_addref(&b->dev->com); MEM32(ARG(1)) = b->dev->com.guest; return D3D_OK; }
+COM_METHOD(buf, GetDevice, 2) { d3d_buffer *b = BUF; void_com_addref(&b->dev->com); GSTORE_PTR(ARGP(1), b->dev->com.guest); return D3D_OK; }
 COM_METHOD(buf, SetPrivateData, 5) { return D3D_OK; }
 COM_METHOD(buf, GetPrivateData, 4) { return D3DERR_NOTFOUND; }
 COM_METHOD(buf, FreePrivateData, 2) { return D3D_OK; }
@@ -1006,7 +1015,7 @@ COM_METHOD(buf, GetType, 1) { return BUF->index ? D3DRTYPE_INDEXBUFFER : D3DRTYP
 
 /* The lock's bookkeeping, on the render thread, in order with the draws: what
  * becomes dirty, and (fresh) the copy its records read from here on. */
-typedef struct { d3d_buffer *b; uint32_t offset, size, flags, fresh; } lock_args;
+typedef struct { d3d_buffer *b; uint32_t offset, size, flags; gva_t fresh; } lock_args;
 
 static void run_buffer_lock(void *args)
 {
@@ -1041,10 +1050,12 @@ static void run_buffer_lock(void *args)
 COM_METHOD(buf, Lock, 5)
 {
     d3d_buffer *b = BUF;
-    uint32_t offset = ARG(1), size = ARG(2), out = ARG(3), flags = ARG(4);
+    uint32_t offset = ARG(1), size = ARG(2), flags = ARG(4);
+    gva_t out = ARGP(3);
     if (offset > b->size) return D3DERR_INVALIDCALL;
+
     if (!size || size > b->size - offset) size = b->size - offset;
-    uint32_t fresh = 0, old = 0;
+    gva_t fresh = 0, old = 0;
     if (!(flags & D3DLOCK_READONLY) && !d3d_rt_reached(BUF_RT(b)->read_at)) {
         if (flags & D3DLOCK_DISCARD) {
             fresh = shadow_collect(b->size);
@@ -1060,7 +1071,7 @@ COM_METHOD(buf, Lock, 5)
     d3d_rt_call(run_buffer_lock, &a, sizeof a);
     if (old) shadow_retire(old, b->size, d3d_rt_position());
     ++b->locks;
-    MEM32(out) = b->shadow + offset;
+    GSTORE_PTR(out, b->shadow + offset);
     return D3D_OK;
 }
 
@@ -1083,7 +1094,7 @@ COM_METHOD(buf, Unlock, 1)
 COM_METHOD(buf, GetDesc, 2)
 {
     d3d_buffer *b = BUF;
-    uint32_t d = ARG(1);
+    gva_t d = ARGP(1);
     MEM32(d) = b->index ? b->format : 100u;          /* D3DFMT_VERTEXDATA */
     MEM32(d + 4) = b->index ? D3DRTYPE_INDEXBUFFER : D3DRTYPE_VERTEXBUFFER;
     MEM32(d + 8) = b->usage; MEM32(d + 12) = b->pool; MEM32(d + 16) = b->size;
@@ -1110,13 +1121,13 @@ static void decl_add(d3d_decl *d, uint16_t stream, uint16_t offset, uint8_t type
 
 static const uint8_t type_sizes[] = {4, 8, 12, 16, 4, 4, 4, 8, 4, 4, 8, 4, 8, 4, 4, 4, 8, 0};
 
-uint32_t d3d_decl_create(d3d_device *dev, uint32_t elements, uint32_t fvf)
+gva_t d3d_decl_create(d3d_device *dev, gva_t elements, uint32_t fvf)
 {
     d3d_decl *d = (d3d_decl *)calloc(1, sizeof *d);
     d->dev = dev;
     d->fvf = fvf;
     if (elements) {
-        for (uint32_t e = elements; MEM16(e) != 0xFF && d->count < 64; e += 8)
+        for (gva_t e = elements; MEM16(e) != 0xFF && d->count < 64; e += 8)
             decl_add(d, MEM16(e), MEM16(e + 2), MEM8(e + 4), MEM8(e + 6), MEM8(e + 7));
     } else {
         uint16_t off = 0;
@@ -1145,34 +1156,35 @@ uint32_t d3d_decl_create(d3d_device *dev, uint32_t elements, uint32_t fvf)
             off += sizes[fmt];
         }
     }
-    uint32_t guest = void_com_wrap(&d->com, &decl_class, 0);
+    gva_t guest = void_com_wrap(&d->com, &decl_class, 0);
     return guest;
 }
 
 #define DECL ((d3d_decl *)void_com_host(THIS_))
 COM_METHOD(decl, QueryInterface, 3)
 {
-    if (void_guid_equal(ARG(1), IID_IDirect3DVertexDeclaration9) || void_guid_equal(ARG(1), IID_IUnknown)) {
-        void_com_addref(&DECL->com); MEM32(ARG(2)) = THIS_; return 0;
+    if (void_guid_equal(ARGP(1), IID_IDirect3DVertexDeclaration9) || void_guid_equal(ARGP(1), IID_IUnknown)) {
+        void_com_addref(&DECL->com); GSTORE_PTR(ARGP(2), THIS_); return 0;
     }
-    MEM32(ARG(2)) = 0;
+    GSTORE_PTR(ARGP(2), 0);
     return E_NOINTERFACE_;
 }
 COM_METHOD(decl, AddRef, 1) { return void_com_addref(&DECL->com); }
 COM_METHOD(decl, Release, 1) { return void_com_release(&DECL->com); }
-COM_METHOD(decl, GetDevice, 2) { d3d_decl *d = DECL; void_com_addref(&d->dev->com); MEM32(ARG(1)) = d->dev->com.guest; return D3D_OK; }
+COM_METHOD(decl, GetDevice, 2) { d3d_decl *d = DECL; void_com_addref(&d->dev->com); GSTORE_PTR(ARGP(1), d->dev->com.guest); return D3D_OK; }
 COM_METHOD(decl, GetDeclaration, 3)
 {
     d3d_decl *d = DECL;
-    uint32_t out = ARG(1), count = ARG(2);
+    gva_t out = ARGP(1), count = ARGP(2);
     if (out) {
         for (int i = 0; i < d->count; ++i) {
-            uint32_t e = out + 8u * (uint32_t)i;
+            gva_t e = out + 8u * (uint32_t)i;
             MEM16(e) = d->elements[i].stream; MEM16(e + 2) = d->elements[i].offset;
             MEM8(e + 4) = d->elements[i].type; MEM8(e + 5) = d->elements[i].method;
             MEM8(e + 6) = d->elements[i].usage; MEM8(e + 7) = d->elements[i].usage_index;
         }
-        uint32_t end = out + 8u * (uint32_t)d->count;
+        gva_t end = out + 8u * (uint32_t)d->count;
+
         MEM16(end) = 0xFF; MEM16(end + 2) = 0; MEM8(end + 4) = 17; MEM8(end + 5) = 0; MEM8(end + 6) = 0; MEM8(end + 7) = 0;
     }
     MEM32(count) = (uint32_t)d->count + 1;
@@ -1369,7 +1381,7 @@ static void run_query_create(void *args)
     if (q->type == 9) ++query_live;
 }
 
-uint32_t d3d_query_create(d3d_device *dev, uint32_t type)
+gva_t d3d_query_create(d3d_device *dev, uint32_t type)
 {
     static int idle_set;
     if (!idle_set) { idle_set = 1; d3d_rt_set_idle(d3d_query_watch); }
@@ -1377,22 +1389,22 @@ uint32_t d3d_query_create(d3d_device *dev, uint32_t type)
     q->dev = dev;
     q->type = type;
     d3d_rt_call(run_query_create, &q, sizeof q);
-    uint32_t guest = void_com_wrap(&q->com, &query_class, 0);
+    gva_t guest = void_com_wrap(&q->com, &query_class, 0);
     q->com.destroy = query_destroy;
     return guest;
 }
 
 COM_METHOD(qry, QueryInterface, 3)
 {
-    if (void_guid_equal(ARG(1), IID_IDirect3DQuery9) || void_guid_equal(ARG(1), IID_IUnknown)) {
-        void_com_addref(&QRY->com); MEM32(ARG(2)) = THIS_; return 0;
+    if (void_guid_equal(ARGP(1), IID_IDirect3DQuery9) || void_guid_equal(ARGP(1), IID_IUnknown)) {
+        void_com_addref(&QRY->com); GSTORE_PTR(ARGP(2), THIS_); return 0;
     }
-    MEM32(ARG(2)) = 0;
+    GSTORE_PTR(ARGP(2), 0);
     return E_NOINTERFACE_;
 }
 COM_METHOD(qry, AddRef, 1) { return void_com_addref(&QRY->com); }
 COM_METHOD(qry, Release, 1) { return void_com_release(&QRY->com); }
-COM_METHOD(qry, GetDevice, 2) { d3d_query *q = QRY; void_com_addref(&q->dev->com); MEM32(ARG(1)) = q->dev->com.guest; return D3D_OK; }
+COM_METHOD(qry, GetDevice, 2) { d3d_query *q = QRY; void_com_addref(&q->dev->com); GSTORE_PTR(ARGP(1), q->dev->com.guest); return D3D_OK; }
 COM_METHOD(qry, GetType, 1) { return QRY->type; }
 COM_METHOD(qry, GetDataSize, 1) { d3d_query *q = QRY; return q->type == 4 ? 16u : 4u; }
 
@@ -1507,7 +1519,8 @@ static int query_result(d3d_query *q, uint32_t flags)
 COM_METHOD(qry, GetData, 4)
 {
     d3d_query *q = QRY;
-    uint32_t out = ARG(1), size = ARG(2), flags = ARG(3);
+    gva_t out = ARGP(1);
+    uint32_t size = ARG(2), flags = ARG(3);
     if (q->type == 4) {
         query_pending_spins = 0;
         if (out && size >= 16) { MEM32(out) = FOURCC('C','A','C','H'); MEM32(out + 4) = 1; MEM32(out + 8) = 16; MEM32(out + 12) = 7; }
@@ -1561,7 +1574,7 @@ static void stateblock_destroy(void_com_object *o)
     free(sb);
 }
 
-uint32_t d3d_stateblock_create(d3d_device *dev, uint32_t type)
+gva_t d3d_stateblock_create(d3d_device *dev, uint32_t type)
 {
     d3d_stateblock *sb = (d3d_stateblock *)calloc(1, sizeof *sb);
     sb->dev = dev;
@@ -1591,7 +1604,7 @@ uint32_t d3d_stateblock_create(d3d_device *dev, uint32_t type)
         memset(sb->rec_clip, 1, sizeof sb->rec_clip);
         sb->rec_viewport = sb->rec_scissor = sb->rec_indices = sb->rec_material = 1;
     }
-    uint32_t guest = void_com_wrap(&sb->com, &stateblock_class, 0);
+    gva_t guest = void_com_wrap(&sb->com, &stateblock_class, 0);
     sb->com.destroy = stateblock_destroy;
     if (type) d3d_stateblock_capture(sb);
     return guest;
@@ -1635,15 +1648,15 @@ void d3d_stateblock_capture(d3d_stateblock *sb)
 
 COM_METHOD(sb, QueryInterface, 3)
 {
-    if (void_guid_equal(ARG(1), IID_IDirect3DStateBlock9) || void_guid_equal(ARG(1), IID_IUnknown)) {
-        void_com_addref(&SB->com); MEM32(ARG(2)) = THIS_; return 0;
+    if (void_guid_equal(ARGP(1), IID_IDirect3DStateBlock9) || void_guid_equal(ARGP(1), IID_IUnknown)) {
+        void_com_addref(&SB->com); GSTORE_PTR(ARGP(2), THIS_); return 0;
     }
-    MEM32(ARG(2)) = 0;
+    GSTORE_PTR(ARGP(2), 0);
     return E_NOINTERFACE_;
 }
 COM_METHOD(sb, AddRef, 1) { return void_com_addref(&SB->com); }
 COM_METHOD(sb, Release, 1) { return void_com_release(&SB->com); }
-COM_METHOD(sb, GetDevice, 2) { d3d_stateblock *s = SB; void_com_addref(&s->dev->com); MEM32(ARG(1)) = s->dev->com.guest; return D3D_OK; }
+COM_METHOD(sb, GetDevice, 2) { d3d_stateblock *s = SB; void_com_addref(&s->dev->com); GSTORE_PTR(ARGP(1), s->dev->com.guest); return D3D_OK; }
 COM_METHOD(sb, Capture, 1) { d3d_stateblock_capture(SB); return D3D_OK; }
 COM_METHOD(sb, Apply, 1) { d3d_stateblock_apply(SB); return D3D_OK; }
 static const void_fn stateblock_methods[] = { sb_QueryInterface, sb_AddRef, sb_Release, sb_GetDevice, sb_Capture, sb_Apply };
@@ -1654,10 +1667,10 @@ typedef struct { void_com_object com; d3d_device *dev; } swapchain_t;
 #define SC ((swapchain_t *)void_com_host(THIS_))
 COM_METHOD(sc, QueryInterface, 3)
 {
-    if (void_guid_equal(ARG(1), IID_IDirect3DSwapChain9) || void_guid_equal(ARG(1), IID_IUnknown)) {
-        void_com_addref(&SC->com); MEM32(ARG(2)) = THIS_; return 0;
+    if (void_guid_equal(ARGP(1), IID_IDirect3DSwapChain9) || void_guid_equal(ARGP(1), IID_IUnknown)) {
+        void_com_addref(&SC->com); GSTORE_PTR(ARGP(2), THIS_); return 0;
     }
-    MEM32(ARG(2)) = 0;
+    GSTORE_PTR(ARGP(2), 0);
     return E_NOINTERFACE_;
 }
 COM_METHOD(sc, AddRef, 1) { return void_com_addref(&SC->com); }
@@ -1677,29 +1690,31 @@ COM_METHOD(sc, GetBackBuffer, 4)
 {
     swapchain_t *s = SC;
     void_com_addref(&s->dev->backbuffer->com);
-    MEM32(ARG(3)) = s->dev->backbuffer->com.guest;
+    GSTORE_PTR(ARGP(3), s->dev->backbuffer->com.guest);
     return D3D_OK;
 }
-COM_METHOD(sc, GetRasterStatus, 2) { MEM32(ARG(1)) = 0; MEM32(ARG(1) + 4) = 0; return D3D_OK; }
+COM_METHOD(sc, GetRasterStatus, 2) { MEM32(ARGP(1)) = 0; MEM32(ARGP(1) + 4) = 0; return D3D_OK; }
 COM_METHOD(sc, GetDisplayMode, 2)
 {
     swapchain_t *s = SC;
-    uint32_t out = ARG(1);
+    gva_t out = ARGP(1);
     MEM32(out) = s->dev->pp[0]; MEM32(out + 4) = s->dev->pp[1]; MEM32(out + 8) = 60; MEM32(out + 12) = 22;
     return D3D_OK;
 }
-COM_METHOD(sc, GetDevice, 2) { swapchain_t *s = SC; void_com_addref(&s->dev->com); MEM32(ARG(1)) = s->dev->com.guest; return D3D_OK; }
+COM_METHOD(sc, GetDevice, 2) { swapchain_t *s = SC; void_com_addref(&s->dev->com); GSTORE_PTR(ARGP(1), s->dev->com.guest); return D3D_OK; }
 COM_METHOD(sc, GetPresentParameters, 2)
 {
     swapchain_t *s = SC;
-    for (int i = 0; i < 14; ++i) MEM32(ARG(1) + 4u * (uint32_t)i) = s->dev->pp[i];
+    void d3d_pp_write(const d3d_device *dev, gva_t pp);
+    d3d_pp_write(s->dev, ARGP(1));
     return D3D_OK;
 }
 static const void_fn swapchain_methods[] = { sc_QueryInterface, sc_AddRef, sc_Release, sc_Present, sc_GetFrontBufferData,
     sc_GetBackBuffer, sc_GetRasterStatus, sc_GetDisplayMode, sc_GetDevice, sc_GetPresentParameters };
 static void_com_class swapchain_class = { "IDirect3DSwapChain9", 10, swapchain_methods, 0 };
 
-uint32_t d3d_swapchain_create(d3d_device *dev)
+gva_t d3d_swapchain_create(d3d_device *dev)
+
 {
     swapchain_t *s = (swapchain_t *)calloc(1, sizeof *s);
     s->dev = dev;

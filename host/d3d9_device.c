@@ -28,7 +28,7 @@ typedef struct { void_com_object com; } d3d9_t;
 /* ============================================================ IDirect3D9 */
 static int hex_digit(char c) { return c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10; }
 
-static void fill_caps(uint32_t out)
+static void fill_caps(gva_t out)
 {
     size_t n = strlen(pc_caps_hex) / 2;
     for (size_t i = 0; i < n && i < 304; ++i)
@@ -56,12 +56,12 @@ static const uint32_t modes[][2] = {
 COM_METHOD(d3d9, QueryInterface, 3)
 {
     d3d9_t *d = (d3d9_t *)void_com_host(THIS_);
-    if (void_guid_equal(ARG(1), IID_IDirect3D9) || void_guid_equal(ARG(1), IID_IUnknown)) {
+    if (void_guid_equal(ARGP(1), IID_IDirect3D9) || void_guid_equal(ARGP(1), IID_IUnknown)) {
         void_com_addref(&d->com);
-        MEM32(ARG(2)) = THIS_;
+        GSTORE_PTR(ARGP(2), THIS_);
         return 0;
     }
-    MEM32(ARG(2)) = 0;
+    GSTORE_PTR(ARGP(2), 0);
     return E_NOINTERFACE_;
 }
 COM_METHOD(d3d9, AddRef, 1) { return void_com_addref((void_com_object *)void_com_host(THIS_)); }
@@ -72,7 +72,7 @@ COM_METHOD(d3d9, GetAdapterCount, 1) { return 1; }
 COM_METHOD(d3d9, GetAdapterIdentifier, 4)
 {
     if (ARG(1)) return D3DERR_INVALIDCALL;
-    uint32_t out = ARG(3);
+    gva_t out = ARGP(3);
     memset(GPTR(out), 0, 1100);
     void_utf8_to_ga("nvldumd.dll", out, 512);
     void_utf8_to_ga("NVIDIA GeForce RTX 4060", out + 512, 512);
@@ -143,7 +143,8 @@ COM_METHOD(d3d9, GetAdapterModeCount, 3)
 
 COM_METHOD(d3d9, EnumAdapterModes, 5)
 {
-    uint32_t format = ARG(2), index = ARG(3), out = ARG(4);
+    uint32_t format = ARG(2), index = ARG(3);
+    gva_t out = ARGP(4);
     if (ARG(1) || !mode_format_ok(format) || index > MODE_COUNT) return D3DERR_INVALIDCALL;
     uint32_t native[2];
     const uint32_t *size = index < MODE_COUNT ? modes[index] : extra_display_mode(native) ? native : NULL;
@@ -156,7 +157,7 @@ COM_METHOD(d3d9, GetAdapterDisplayMode, 3)
 {
     uint32_t size[2];
     if (ARG(1) || !adapter_display_size(size)) return D3DERR_INVALIDCALL;
-    uint32_t out = ARG(2);
+    gva_t out = ARGP(2);
     MEM32(out) = size[0]; MEM32(out + 4) = size[1]; MEM32(out + 8) = adapter_refresh_rate(); MEM32(out + 12) = 22;
     return D3D_OK;
 }
@@ -217,7 +218,8 @@ COM_METHOD(d3d9, CheckDeviceFormat, 7)
 
 COM_METHOD(d3d9, CheckDeviceMultiSampleType, 7)
 {
-    uint32_t type = ARG(5), quality = ARG(6);
+    uint32_t type = ARG(5);
+    gva_t quality = ARGP(6);
     if (type == 0) { if (quality) MEM32(quality) = 1; return D3D_OK; }
     if (type == 2 || type == 4) { if (quality) MEM32(quality) = 1; return D3DERR_NOTAVAILABLE; }
     return D3DERR_NOTAVAILABLE;
@@ -228,18 +230,19 @@ COM_METHOD(d3d9, CheckDeviceFormatConversion, 5) { return D3D_OK; }
 
 COM_METHOD(d3d9, GetDeviceCaps, 4)
 {
-    fill_caps(ARG(3));
+    fill_caps(ARGP(3));
     return D3D_OK;
 }
 
 COM_METHOD(d3d9, GetAdapterMonitor, 2) { return 0x00070001u; }
 
-uint32_t d3d_device_create(uint32_t d3d9, uint32_t window, uint32_t behavior, uint32_t pp, uint32_t *out);
+uint32_t d3d_device_create(gva_t d3d9, gva_t window, uint32_t behavior, gva_t pp, gva_t *out);
 COM_METHOD(d3d9, CreateDevice, 7)
 {
-    uint32_t out = 0;
-    uint32_t hr = d3d_device_create(THIS_, ARG(3), ARG(4), ARG(5), &out);
-    MEM32(ARG(6)) = out;
+    gva_t out = 0;
+    uint32_t hr = d3d_device_create(THIS_, ARGP(3), ARG(4), ARGP(5), &out);
+    GSTORE_PTR(ARGP(6), out);
+
     return hr;
 }
 
@@ -251,6 +254,17 @@ static const void_fn d3d9_methods[] = {
 };
 static void_com_class d3d9_class = { "IDirect3D9", 17, d3d9_methods, 0 };
 
+/* The IDirect3D9 of this renderer. */
+gva_t d3d_gl_create9(uint32_t sdk)
+{
+    void_log("[d3d9] renderer=gles");
+    d3d9_t *d = (d3d9_t *)calloc(1, sizeof *d);
+    gva_t guest = void_com_wrap(&d->com, &d3d9_class, 0);
+    void_log("[d3d9] Direct3DCreate9(%u) = %08llX", sdk, (unsigned long long)guest);
+    return guest;
+}
+
+#ifndef VOID_D3D9_HOST64   /* the 64-bit host exports d3d9.dll itself (host64_d3d9.c) */
 WINAPI_EXPORT("d3d9.dll", Direct3DCreate9, 1)
 {
     const char *renderer = getenv("VOID_RENDERER");
@@ -261,17 +275,15 @@ WINAPI_EXPORT("d3d9.dll", Direct3DCreate9, 1)
         }
         return void_dxvk_create9(ARG(0));
     }
-    void_log("[d3d9] renderer=gles");
-    d3d9_t *d = (d3d9_t *)calloc(1, sizeof *d);
-    uint32_t guest = void_com_wrap(&d->com, &d3d9_class, 0);
-    void_log("[d3d9] Direct3DCreate9(%u) = %08X", ARG(0), guest);
-    return guest;
+    return d3d_gl_create9(ARG(0));
 }
 
 WINAPI_EXPORT("d3d9.dll", D3DPERF_SetOptions, 1) { return 0; }
 WINAPI_EXPORT("d3d9.dll", D3DPERF_BeginEvent, 2) { return 0; }
 WINAPI_EXPORT("d3d9.dll", D3DPERF_EndEvent, 0) { return 0; }
 WINAPI_EXPORT("d3d9.dll", D3DPERF_GetStatus, 0) { return 0; }
+#endif
+
 
 /* ===================================================== device: defaults */
 static uint32_t f2u(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
@@ -324,12 +336,20 @@ static void set_default_viewport(d3d_device *dev, d3d_surface *rt)
     DIRTY(dev, dev->st.viewport); DIRTY(dev, dev->st.viewport_z); DIRTY(dev, dev->st.scissor);
 }
 
-/* Reference counts the device holds on bound objects, like D3D. */
+/* Reference counts the device holds on bound objects, like D3D. The 64-bit host keeps them private, as Direct3D 9
+ * does: a game may release a bound object down to the count it sees as zero. */
+#ifdef VOID_D3D9_HOST64
+#define bind_hold(o) void_com_bind(o)
+#define bind_drop(o) void_com_unbind(o)
+#else
+#define bind_hold(o) void_com_addref(o)
+#define bind_drop(o) void_com_release(o)
+#endif
 void d3d_ref_set(void **slot, void *object)
 {
     if (*slot == object) return;
-    if (object) void_com_addref((void_com_object *)object);
-    if (*slot) void_com_release((void_com_object *)*slot);
+    if (object) bind_hold((void_com_object *)object);
+    if (*slot) bind_drop((void_com_object *)*slot);
     *slot = object;
 }
 #define bind_ref d3d_ref_set
@@ -344,7 +364,33 @@ void d3d_state_release(d3d_state *state)
     bind_ref(&state->ps, NULL);
 }
 
-static void *host_or_null(uint32_t guest) { return guest ? void_com_host(guest) : NULL; }
+static void *host_or_null(gva_t guest) { return guest ? void_com_host(guest) : NULL; }
+
+/* D3DPRESENT_PARAMETERS to and from the device's 14 dwords (the x86 layout). On x64 hDeviceWindow is 64 bits and
+ * the fields after it move by 4: pp[7] keeps its low half, pp_window all of it. */
+static void pp_read(d3d_device *dev, gva_t pp)
+{
+#ifdef VOID_D3D9_HOST64
+    for (int i = 0; i < 7; ++i) dev->pp[i] = MEM32(pp + 4u * (uint32_t)i);
+    dev->pp_window = MEM64(pp + 32);
+    dev->pp[7] = (uint32_t)dev->pp_window;
+    for (int i = 8; i < 14; ++i) dev->pp[i] = MEM32(pp + 40u + 4u * (uint32_t)(i - 8));
+#else
+    for (int i = 0; i < 14; ++i) dev->pp[i] = MEM32(pp + 4u * (uint32_t)i);
+    dev->pp_window = dev->pp[7];
+#endif
+}
+
+void d3d_pp_write(const d3d_device *dev, gva_t pp)
+{
+#ifdef VOID_D3D9_HOST64
+    for (int i = 0; i < 7; ++i) MEM32(pp + 4u * (uint32_t)i) = dev->pp[i];
+    MEM64(pp + 32) = dev->pp_window;
+    for (int i = 8; i < 14; ++i) MEM32(pp + 40u + 4u * (uint32_t)(i - 8)) = dev->pp[i];
+#else
+    for (int i = 0; i < 14; ++i) MEM32(pp + 4u * (uint32_t)i) = dev->pp[i];
+#endif
+}
 
 /* Render target and depth slots hold a reference on the surface's owner: a
  * texture level keeps its texture alive while bound (as in D3D9). */
@@ -352,10 +398,11 @@ static void *host_or_null(uint32_t guest) { return guest ? void_com_host(guest) 
 static int bind_surface(d3d_surface **slot, d3d_surface *s)
 {
     if (*slot == s) return 0;
-    if (s) void_com_addref(d3d_surface_owner(s));
-    if (*slot) void_com_release(d3d_surface_owner(*slot));
+    if (s) bind_hold(d3d_surface_owner(s));
+    if (*slot) bind_drop(d3d_surface_owner(*slot));
     *slot = s;
     return 1;
+
 }
 
 static void make_backbuffer(d3d_device *dev)
@@ -390,12 +437,12 @@ static void bound_clear(void);
 COM_METHOD(dev, QueryInterface, 3)
 {
     d3d_device *d = DEV;
-    if (void_guid_equal(ARG(1), IID_IDirect3DDevice9) || void_guid_equal(ARG(1), IID_IUnknown)) {
+    if (void_guid_equal(ARGP(1), IID_IDirect3DDevice9) || void_guid_equal(ARGP(1), IID_IUnknown)) {
         void_com_addref(&d->com);
-        MEM32(ARG(2)) = THIS_;
+        GSTORE_PTR(ARGP(2), THIS_);
         return 0;
     }
-    MEM32(ARG(2)) = 0;
+    GSTORE_PTR(ARGP(2), 0);
     return E_NOINTERFACE_;
 }
 COM_METHOD(dev, AddRef, 1) { return void_com_addref(&DEV->com); }
@@ -407,24 +454,25 @@ COM_METHOD(dev, GetDirect3D, 2)
 {
     d3d_device *d = DEV;
     void_com_addref((void_com_object *)void_com_host(d->d3d9));
-    MEM32(ARG(1)) = d->d3d9;
+    GSTORE_PTR(ARGP(1), d->d3d9);
     return D3D_OK;
 }
-COM_METHOD(dev, GetDeviceCaps, 2) { fill_caps(ARG(1)); return D3D_OK; }
+COM_METHOD(dev, GetDeviceCaps, 2) { fill_caps(ARGP(1)); return D3D_OK; }
 COM_METHOD(dev, GetDisplayMode, 3)
 {
     if (ARG(1)) return D3DERR_INVALIDCALL;
     int w, h;
     void_input_screen_size(&w, &h);
-    uint32_t out = ARG(2);
+    gva_t out = ARGP(2);
     MEM32(out) = (uint32_t)w; MEM32(out + 4) = (uint32_t)h; MEM32(out + 8) = adapter_refresh_rate(); MEM32(out + 12) = 22;
     return D3D_OK;
 }
 COM_METHOD(dev, GetCreationParameters, 2)
 {
     d3d_device *d = DEV;
-    uint32_t out = ARG(1);
-    MEM32(out) = 0; MEM32(out + 4) = 1; MEM32(out + 8) = d->window; MEM32(out + 12) = d->behavior;
+    gva_t out = ARGP(1);
+    /* D3DDEVICE_CREATION_PARAMETERS: hFocusWindow is pointer-sized. */
+    MEM32(out) = 0; MEM32(out + 4) = 1; GSTORE_PTR(out + 8, d->window); MEM32(out + 8 + GUEST_PTR_BYTES) = d->behavior;
     return D3D_OK;
 }
 COM_METHOD(dev, SetCursorProperties, 4) { return D3D_OK; }
@@ -436,7 +484,7 @@ COM_METHOD(dev, GetSwapChain, 3)
     d3d_device *d = DEV;
     if (ARG(1)) return D3DERR_INVALIDCALL;
     void_com_addref((void_com_object *)void_com_host(d->swapchain));
-    MEM32(ARG(2)) = d->swapchain;
+    GSTORE_PTR(ARGP(2), d->swapchain);
     return D3D_OK;
 }
 COM_METHOD(dev, GetNumberOfSwapChains, 1) { return 1; }
@@ -444,14 +492,14 @@ COM_METHOD(dev, GetNumberOfSwapChains, 1) { return 1; }
 COM_METHOD(dev, Reset, 2)
 {
     d3d_device *d = DEV;
-    extern void void_postfx_reset(uint32_t);
+    extern void void_postfx_reset(gva_t);
     void_postfx_reset(THIS_);
-    uint32_t pp = ARG(1);
-    for (int i = 0; i < 14; ++i) d->pp[i] = MEM32(pp + 4u * (uint32_t)i);
+    gva_t pp = ARGP(1);
+    pp_read(d, pp);
     if (!d->pp[2]) d->pp[2] = 22;
     d3d_gl_set_present_interval(d->pp[13]);
     make_backbuffer(d);
-    for (int i = 0; i < 14; ++i) MEM32(pp + 4u * (uint32_t)i) = d->pp[i];
+    d3d_pp_write(d, pp);
     d3d_state_release(&d->st);
     default_state(d, &d->st);
     bound_clear();
@@ -464,7 +512,7 @@ COM_METHOD(dev, Reset, 2)
 COM_METHOD(dev, Present, 5)
 {
     d3d_device *d = DEV;
-    extern void void_postfx_present(uint32_t);
+    extern void void_postfx_present(gva_t);
     void_postfx_present(THIS_);
     { extern void void_adpf_work_end(void); void_adpf_work_end(); }
     d3d_gl_present(d);
@@ -479,16 +527,16 @@ COM_METHOD(dev, GetBackBuffer, 5)
     d3d_device *d = DEV;
     if (ARG(1) || ARG(2)) return D3DERR_INVALIDCALL;
     void_com_addref(&d->backbuffer->com);
-    MEM32(ARG(4)) = d->backbuffer->com.guest;
+    GSTORE_PTR(ARGP(4), d->backbuffer->com.guest);
     return D3D_OK;
 }
 
-COM_METHOD(dev, GetRasterStatus, 3) { MEM32(ARG(2)) = 0; MEM32(ARG(2) + 4) = 0; return D3D_OK; }
+COM_METHOD(dev, GetRasterStatus, 3) { MEM32(ARGP(2)) = 0; MEM32(ARGP(2) + 4) = 0; return D3D_OK; }
 COM_METHOD(dev, SetDialogBoxMode, 2) { return D3D_OK; }
 COM_METHOD(dev, SetGammaRamp, 4) { return 0; }
 COM_METHOD(dev, GetGammaRamp, 3)
 {
-    uint32_t ramp = ARG(2);
+    gva_t ramp = ARGP(2);
     for (uint32_t i = 0; i < 256; ++i) MEM16(ramp + 2 * i) = MEM16(ramp + 512 + 2 * i) = MEM16(ramp + 1024 + 2 * i) = (uint16_t)(i * 257);
     return 0;
 }
@@ -500,11 +548,11 @@ COM_METHOD(dev, CreateTexture, 9)
     if (!d3d_format_find(format)) { void_log("[d3d9] CreateTexture: unsupported format %u", format); return D3DERR_INVALIDCALL; }
     d3d_texture *t = d3d_texture_new(d, D3DRTYPE_TEXTURE, w, h, 1, levels, usage, format, pool);
     if (!t) return D3DERR_INVALIDCALL;
-    MEM32(ARG(7)) = d3d_wrap_texture(t);
-    if (d3d_trace_active()) void_log("[trace] CreateTexture %ux%u levels %u usage %X format %u pool %u = %08X", w, h, t->levels,
-        usage, format, pool, MEM32(ARG(7)));
-    VLOG("[d3d9] CreateTexture %ux%u levels %u usage %X format %u pool %u = %08X caller %08X", w, h, t->levels, usage, format, pool,
-         MEM32(ARG(7)), MEM32(g_esp));
+    GSTORE_PTR(ARGP(7), d3d_wrap_texture(t));
+    if (d3d_trace_active()) void_log("[trace] CreateTexture %ux%u levels %u usage %X format %u pool %u = %08llX", w, h, t->levels,
+        usage, format, pool, (unsigned long long)t->com.guest);
+    VLOG("[d3d9] CreateTexture %ux%u levels %u usage %X format %u pool %u = %08llX", w, h, t->levels, usage, format, pool,
+         (unsigned long long)t->com.guest);
     return D3D_OK;
 }
 
@@ -515,7 +563,7 @@ COM_METHOD(dev, CreateVolumeTexture, 10)
     if (!d3d_format_find(format)) return D3DERR_INVALIDCALL;
     d3d_texture *t = d3d_texture_new(d, D3DRTYPE_VOLUMETEXTURE, w, h, depth, levels, usage, format, pool);
     if (!t) return D3DERR_INVALIDCALL;
-    MEM32(ARG(8)) = d3d_wrap_texture(t);
+    GSTORE_PTR(ARGP(8), d3d_wrap_texture(t));
     return D3D_OK;
 }
 
@@ -526,23 +574,23 @@ COM_METHOD(dev, CreateCubeTexture, 8)
     if (!d3d_format_find(format)) { void_log("[d3d9] CreateCubeTexture: unsupported format %u", format); return D3DERR_INVALIDCALL; }
     d3d_texture *t = d3d_texture_new(d, D3DRTYPE_CUBETEXTURE, edge, edge, 1, levels, usage, format, pool);
     if (!t) return D3DERR_INVALIDCALL;
-    MEM32(ARG(6)) = d3d_wrap_texture(t);
+    GSTORE_PTR(ARGP(6), d3d_wrap_texture(t));
     return D3D_OK;
 }
 
-uint32_t d3d_buffer_create(d3d_device *dev, int index, uint32_t length, uint32_t usage, uint32_t format, uint32_t pool);
+gva_t d3d_buffer_create(d3d_device *dev, int index, uint32_t length, uint32_t usage, uint32_t format, uint32_t pool);
 
 COM_METHOD(dev, CreateVertexBuffer, 7)
 {
-    uint32_t b = d3d_buffer_create(DEV, 0, ARG(1), ARG(2), ARG(3), ARG(4));
-    MEM32(ARG(5)) = b;
+    gva_t b = d3d_buffer_create(DEV, 0, ARG(1), ARG(2), ARG(3), ARG(4));
+    GSTORE_PTR(ARGP(5), b);
     return b ? D3D_OK : D3DERR_OUTOFVIDEOMEMORY;
 }
 
 COM_METHOD(dev, CreateIndexBuffer, 7)
 {
-    uint32_t b = d3d_buffer_create(DEV, 1, ARG(1), ARG(2), ARG(3), ARG(4));
-    MEM32(ARG(5)) = b;
+    gva_t b = d3d_buffer_create(DEV, 1, ARG(1), ARG(2), ARG(3), ARG(4));
+    GSTORE_PTR(ARGP(5), b);
     return b ? D3D_OK : D3DERR_OUTOFVIDEOMEMORY;
 }
 
@@ -551,8 +599,8 @@ COM_METHOD(dev, CreateRenderTarget, 9)
     d3d_device *d = DEV;
     if (!d3d_format_find(ARG(3))) return D3DERR_INVALIDCALL;
     d3d_surface *s = d3d_surface_new(d, ARG(1), ARG(2), ARG(3), D3DUSAGE_RENDERTARGET, D3DPOOL_DEFAULT, ARG(4));
-    MEM32(ARG(7)) = s->com.guest;
-    VLOG("[d3d9] CreateRenderTarget %ux%u format %u = %08X", ARG(1), ARG(2), ARG(3), s->com.guest);
+    GSTORE_PTR(ARGP(7), s->com.guest);
+    VLOG("[d3d9] CreateRenderTarget %ux%u format %u = %08llX", ARG(1), ARG(2), ARG(3), (unsigned long long)s->com.guest);
     return D3D_OK;
 }
 
@@ -561,21 +609,22 @@ COM_METHOD(dev, CreateDepthStencilSurface, 9)
     d3d_device *d = DEV;
     if (!d3d_format_find(ARG(3))) return D3DERR_INVALIDCALL;
     d3d_surface *s = d3d_surface_new(d, ARG(1), ARG(2), ARG(3), D3DUSAGE_DEPTHSTENCIL, D3DPOOL_DEFAULT, ARG(4));
-    MEM32(ARG(7)) = s->com.guest;
+    GSTORE_PTR(ARGP(7), s->com.guest);
+
     return D3D_OK;
 }
 
-void d3d_update_surface(d3d_surface *src, uint32_t src_rect, d3d_surface *dst, uint32_t dst_point);
+void d3d_update_surface(d3d_surface *src, gva_t src_rect, d3d_surface *dst, gva_t dst_point);
 COM_METHOD(dev, UpdateSurface, 5)
 {
-    d3d_update_surface((d3d_surface *)void_com_host(ARG(1)), ARG(2), (d3d_surface *)void_com_host(ARG(3)), ARG(4));
+    d3d_update_surface((d3d_surface *)void_com_host(ARGP(1)), ARGP(2), (d3d_surface *)void_com_host(ARGP(3)), ARGP(4));
     return D3D_OK;
 }
 
 void d3d_update_texture(d3d_texture *src, d3d_texture *dst);
 COM_METHOD(dev, UpdateTexture, 3)
 {
-    d3d_update_texture((d3d_texture *)void_com_host(ARG(1)), (d3d_texture *)void_com_host(ARG(2)));
+    d3d_update_texture((d3d_texture *)void_com_host(ARGP(1)), (d3d_texture *)void_com_host(ARGP(2)));
     return D3D_OK;
 }
 
@@ -583,7 +632,7 @@ COM_METHOD(dev, UpdateTexture, 3)
  * texture level's (UE3's RHIReadSurfaceData, behind ConstructTexture2D and so the HUD's talk
  * portraits, reads into GetSurfaceLevel(0) of a one-level SYSTEMMEM texture). LockRect returns
  * the same per-level slot (surface_storage), allocated here on first use exactly as it would be. */
-static uint32_t system_copy(d3d_surface *s)
+static gva_t system_copy(d3d_surface *s)
 {
     if (s->sysmem) return s->sysmem;
     d3d_texture *t = s->container;
@@ -595,8 +644,8 @@ static uint32_t system_copy(d3d_surface *s)
 
 COM_METHOD(dev, GetRenderTargetData, 3)
 {
-    d3d_surface *src = (d3d_surface *)host_or_null(ARG(1)), *dst = (d3d_surface *)host_or_null(ARG(2));
-    uint32_t mem = dst ? system_copy(dst) : 0;
+    d3d_surface *src = (d3d_surface *)host_or_null(ARGP(1)), *dst = (d3d_surface *)host_or_null(ARGP(2));
+    gva_t mem = dst ? system_copy(dst) : 0;
     if (!src || !mem || src->width != dst->width || src->height != dst->height) return D3DERR_INVALIDCALL;
     d3d_gl_read_surface(src, mem, dst->pitch);
     return D3D_OK;
@@ -605,13 +654,13 @@ COM_METHOD(dev, GetRenderTargetData, 3)
 COM_METHOD(dev, GetFrontBufferData, 3)
 {
     d3d_device *d = DEV;
-    d3d_surface *dst = (d3d_surface *)void_com_host(ARG(2));
+    d3d_surface *dst = (d3d_surface *)void_com_host(ARGP(2));
     if (!dst->sysmem) return D3DERR_INVALIDCALL;
     d3d_gl_read_surface(d->backbuffer, dst->sysmem, dst->pitch);
     return D3D_OK;
 }
 
-static int read_rect(uint32_t va, d3d_surface *s, uint32_t r[4])
+static int read_rect(gva_t va, d3d_surface *s, uint32_t r[4])
 {
     if (!va) { r[0] = r[1] = 0; r[2] = s->width; r[3] = s->height; return 1; }
     for (int i = 0; i < 4; ++i) r[i] = MEM32(va + 4u * (uint32_t)i);
@@ -620,19 +669,19 @@ static int read_rect(uint32_t va, d3d_surface *s, uint32_t r[4])
 
 COM_METHOD(dev, StretchRect, 6)
 {
-    d3d_surface *src = (d3d_surface *)void_com_host(ARG(1)), *dst = (d3d_surface *)void_com_host(ARG(3));
+    d3d_surface *src = (d3d_surface *)void_com_host(ARGP(1)), *dst = (d3d_surface *)void_com_host(ARGP(3));
     uint32_t sr[4], dr[4];
-    read_rect(ARG(2), src, sr);
-    read_rect(ARG(4), dst, dr);
+    read_rect(ARGP(2), src, sr);
+    read_rect(ARGP(4), dst, dr);
     d3d_gl_blit(src, sr, dst, dr, ARG(5));
     return D3D_OK;
 }
 
 COM_METHOD(dev, ColorFill, 4)
 {
-    d3d_surface *s = (d3d_surface *)void_com_host(ARG(1));
+    d3d_surface *s = (d3d_surface *)void_com_host(ARGP(1));
     uint32_t r[4];
-    read_rect(ARG(2), s, r);
+    read_rect(ARGP(2), s, r);
     d3d_gl_fill(s, r, ARG(3));
     return D3D_OK;
 }
@@ -642,7 +691,7 @@ COM_METHOD(dev, CreateOffscreenPlainSurface, 7)
     d3d_device *d = DEV;
     if (!d3d_format_find(ARG(3))) return D3DERR_INVALIDCALL;
     d3d_surface *s = d3d_surface_new(d, ARG(1), ARG(2), ARG(3), 0, ARG(4), 0);
-    MEM32(ARG(5)) = s->com.guest;
+    GSTORE_PTR(ARGP(5), s->com.guest);
     return D3D_OK;
 }
 
@@ -650,8 +699,8 @@ COM_METHOD(dev, SetRenderTarget, 3)
 {
     d3d_device *d = DEV;
     uint32_t index = ARG(1);
-    if (index > 3 || (index == 0 && !ARG(2))) return D3DERR_INVALIDCALL;
-    d3d_surface *s = (d3d_surface *)host_or_null(ARG(2));
+    if (index > 3 || (index == 0 && !ARGP(2))) return D3DERR_INVALIDCALL;
+    d3d_surface *s = (d3d_surface *)host_or_null(ARGP(2));
     if (bind_surface(&d->rt[index], s)) d->fbo_dirty = 1;
     if (index == 0) set_default_viewport(d, s);
     return D3D_OK;
@@ -662,25 +711,25 @@ COM_METHOD(dev, GetRenderTarget, 3)
     d3d_device *d = DEV;
     uint32_t index = ARG(1);
     if (index > 3) return D3DERR_INVALIDCALL;
-    if (!d->rt[index]) { MEM32(ARG(2)) = 0; return D3DERR_NOTFOUND; }
+    if (!d->rt[index]) { GSTORE_PTR(ARGP(2), 0); return D3DERR_NOTFOUND; }
     void_com_addref(d3d_surface_owner(d->rt[index]));
-    MEM32(ARG(2)) = d->rt[index]->com.guest;
+    GSTORE_PTR(ARGP(2), d->rt[index]->com.guest);
     return D3D_OK;
 }
 
 COM_METHOD(dev, SetDepthStencilSurface, 2)
 {
     d3d_device *d = DEV;
-    if (bind_surface(&d->ds, (d3d_surface *)host_or_null(ARG(1)))) d->fbo_dirty = 1;
+    if (bind_surface(&d->ds, (d3d_surface *)host_or_null(ARGP(1)))) d->fbo_dirty = 1;
     return D3D_OK;
 }
 
 COM_METHOD(dev, GetDepthStencilSurface, 2)
 {
     d3d_device *d = DEV;
-    if (!d->ds) { MEM32(ARG(1)) = 0; return D3DERR_NOTFOUND; }
+    if (!d->ds) { GSTORE_PTR(ARGP(1), 0); return D3DERR_NOTFOUND; }
     void_com_addref(d3d_surface_owner(d->ds));
-    MEM32(ARG(1)) = d->ds->com.guest;
+    GSTORE_PTR(ARGP(1), d->ds->com.guest);
     return D3D_OK;
 }
 
@@ -698,7 +747,7 @@ COM_METHOD(dev, Clear, 7)
     float z;
     uint32_t zbits = ARG(5);
     memcpy(&z, &zbits, 4);
-    d3d_gl_clear(DEV, ARG(1), ARG(2), ARG(3), ARG(4), z, ARG(6));
+    d3d_gl_clear(DEV, ARG(1), ARGP(2), ARG(3), ARG(4), z, ARG(6));
     return D3D_OK;
 }
 
@@ -717,7 +766,7 @@ COM_METHOD(dev, SetTransform, 3)
 {
     d3d_device *d = DEV;
     uint32_t slot = transform_slot(ARG(1));
-    memcpy(target_state(d)->transforms[slot], GPTR(ARG(2)), 64);
+    memcpy(target_state(d)->transforms[slot], GPTR(ARGP(2)), 64);
     DIRTY(d, target_state(d)->transforms[slot]);
     if (d->recording) d->recording->rec_transform[slot] = 1;
     return D3D_OK;
@@ -725,7 +774,7 @@ COM_METHOD(dev, SetTransform, 3)
 
 COM_METHOD(dev, GetTransform, 3)
 {
-    memcpy(GPTR(ARG(2)), DEV->st.transforms[transform_slot(ARG(1))], 64);
+    memcpy(GPTR(ARGP(2)), DEV->st.transforms[transform_slot(ARG(1))], 64);
     return D3D_OK;
 }
 
@@ -735,7 +784,7 @@ COM_METHOD(dev, MultiplyTransform, 3)
     uint32_t slot = transform_slot(ARG(1));
     float a[16], b[16], r[16];
     memcpy(a, d->st.transforms[slot], 64);
-    memcpy(b, GPTR(ARG(2)), 64);
+    memcpy(b, GPTR(ARGP(2)), 64);
     for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) {
         float s = 0;
         for (int k = 0; k < 4; ++k) s += a[i * 4 + k] * b[k * 4 + j];
@@ -750,7 +799,7 @@ COM_METHOD(dev, SetViewport, 2)
 {
     d3d_device *d = DEV;
     d3d_state *s = target_state(d);
-    uint32_t vp = ARG(1);
+    gva_t vp = ARGP(1);
     for (int i = 0; i < 4; ++i) s->viewport[i] = MEM32(vp + 4u * (uint32_t)i);
     memcpy(s->viewport_z, GPTR(vp + 16), 8);
     DIRTY(d, s->viewport); DIRTY(d, s->viewport_z);
@@ -761,7 +810,7 @@ COM_METHOD(dev, SetViewport, 2)
 COM_METHOD(dev, GetViewport, 2)
 {
     d3d_device *d = DEV;
-    uint32_t vp = ARG(1);
+    gva_t vp = ARGP(1);
     for (int i = 0; i < 4; ++i) MEM32(vp + 4u * (uint32_t)i) = d->st.viewport[i];
     memcpy(GPTR(vp + 16), d->st.viewport_z, 8);
     return D3D_OK;
@@ -770,18 +819,18 @@ COM_METHOD(dev, GetViewport, 2)
 COM_METHOD(dev, SetMaterial, 2)
 {
     d3d_device *d = DEV;
-    memcpy(target_state(d)->material, GPTR(ARG(1)), 68);
+    memcpy(target_state(d)->material, GPTR(ARGP(1)), 68);
     DIRTY(d, target_state(d)->material);
     if (d->recording) d->recording->rec_material = 1;
     return D3D_OK;
 }
-COM_METHOD(dev, GetMaterial, 2) { memcpy(GPTR(ARG(1)), DEV->st.material, 68); return D3D_OK; }
+COM_METHOD(dev, GetMaterial, 2) { memcpy(GPTR(ARGP(1)), DEV->st.material, 68); return D3D_OK; }
 
 COM_METHOD(dev, SetLight, 3)
 {
     d3d_device *d = DEV;
     if (ARG(1) >= 8) return D3D_OK;
-    memcpy(target_state(d)->lights[ARG(1)], GPTR(ARG(2)), 104);
+    memcpy(target_state(d)->lights[ARG(1)], GPTR(ARGP(2)), 104);
     DIRTY(d, target_state(d)->lights[ARG(1)]);
     if (d->recording) d->recording->rec_light[ARG(1)] = 1;
     return D3D_OK;
@@ -789,7 +838,7 @@ COM_METHOD(dev, SetLight, 3)
 COM_METHOD(dev, GetLight, 3)
 {
     if (ARG(1) >= 8) return D3DERR_INVALIDCALL;
-    memcpy(GPTR(ARG(2)), DEV->st.lights[ARG(1)], 104);
+    memcpy(GPTR(ARGP(2)), DEV->st.lights[ARG(1)], 104);
     return D3D_OK;
 }
 COM_METHOD(dev, LightEnable, 3)
@@ -804,14 +853,14 @@ COM_METHOD(dev, LightEnable, 3)
 COM_METHOD(dev, GetLightEnable, 3)
 {
     if (ARG(1) >= 8) return D3DERR_INVALIDCALL;
-    MEM32(ARG(2)) = DEV->st.light_enable[ARG(1)] ? 128u : 0u;
+    MEM32(ARGP(2)) = DEV->st.light_enable[ARG(1)] ? 128u : 0u;
     return D3D_OK;
 }
 COM_METHOD(dev, SetClipPlane, 3)
 {
     d3d_device *d = DEV;
     if (ARG(1) >= 6) return D3DERR_INVALIDCALL;
-    memcpy(target_state(d)->clip_planes[ARG(1)], GPTR(ARG(2)), 16);
+    memcpy(target_state(d)->clip_planes[ARG(1)], GPTR(ARGP(2)), 16);
     DIRTY(d, target_state(d)->clip_planes[ARG(1)]);
     if (d->recording) d->recording->rec_clip[ARG(1)] = 1;
     return D3D_OK;
@@ -819,7 +868,7 @@ COM_METHOD(dev, SetClipPlane, 3)
 COM_METHOD(dev, GetClipPlane, 3)
 {
     if (ARG(1) >= 6) return D3DERR_INVALIDCALL;
-    memcpy(GPTR(ARG(2)), DEV->st.clip_planes[ARG(1)], 16);
+    memcpy(GPTR(ARGP(2)), DEV->st.clip_planes[ARG(1)], 16);
     return D3D_OK;
 }
 
@@ -838,8 +887,9 @@ static int sampler_slot(uint32_t sampler)
     return -1;
 }
 
-static uint32_t bound_texture[20], bound_stream[16], bound_indices, bound_decl, bound_vs, bound_ps;
-#define BOUND_UNKNOWN UINT32_MAX    /* never a guest object: the next bind of the slot takes the full path */
+static gva_t bound_texture[20], bound_stream[16], bound_indices, bound_decl, bound_vs, bound_ps;
+#define BOUND_UNKNOWN ((gva_t)~(gva_t)0)    /* never a guest object: the next bind of the slot takes the full path */
+
 static void bound_clear(void)       /* every slot NULL (device created or reset) */
 {
     memset(bound_texture, 0, sizeof bound_texture);
@@ -883,7 +933,7 @@ static inline uint32_t api_set_render_state(d3d_device *d, uint32_t state, uint3
     return D3D_OK;
 }
 
-static inline uint32_t api_set_texture(d3d_device *d, uint32_t sampler, uint32_t texture)
+static inline uint32_t api_set_texture(d3d_device *d, uint32_t sampler, gva_t texture)
 {
     int slot = sampler_slot(sampler);
     if (slot < 0) return D3DERR_INVALIDCALL;
@@ -915,7 +965,7 @@ static inline uint32_t api_set_sampler_state(d3d_device *d, uint32_t sampler, ui
     return D3D_OK;
 }
 
-static inline uint32_t api_set_vertex_declaration(d3d_device *d, uint32_t decl)
+static inline uint32_t api_set_vertex_declaration(d3d_device *d, gva_t decl)
 {
     if (d->recording) { d3d_ref_set(&d->recording->state.decl, host_or_null(decl)); d->recording->rec_decl = 1; return D3D_OK; }
     if (bound_decl != decl) {
@@ -927,7 +977,7 @@ static inline uint32_t api_set_vertex_declaration(d3d_device *d, uint32_t decl)
     return D3D_OK;
 }
 
-static inline uint32_t api_set_vertex_shader(d3d_device *d, uint32_t shader)
+static inline uint32_t api_set_vertex_shader(d3d_device *d, gva_t shader)
 {
     if (d->recording) { d3d_ref_set(&d->recording->state.vs, host_or_null(shader)); d->recording->rec_vs = 1; return D3D_OK; }
     if (bound_vs != shader) {
@@ -938,7 +988,7 @@ static inline uint32_t api_set_vertex_shader(d3d_device *d, uint32_t shader)
     return D3D_OK;
 }
 
-static inline uint32_t api_set_pixel_shader(d3d_device *d, uint32_t shader)
+static inline uint32_t api_set_pixel_shader(d3d_device *d, gva_t shader)
 {
     if (d->recording) { d3d_ref_set(&d->recording->state.ps, host_or_null(shader)); d->recording->rec_ps = 1; return D3D_OK; }
     if (bound_ps != shader) {
@@ -949,7 +999,7 @@ static inline uint32_t api_set_pixel_shader(d3d_device *d, uint32_t shader)
     return D3D_OK;
 }
 
-static inline uint32_t api_set_stream_source(d3d_device *d, uint32_t n, uint32_t buffer, uint32_t offset, uint32_t stride)
+static inline uint32_t api_set_stream_source(d3d_device *d, uint32_t n, gva_t buffer, uint32_t offset, uint32_t stride)
 {
     if (n >= 16) return D3DERR_INVALIDCALL;
     if (d->recording) {
@@ -977,7 +1027,7 @@ static inline uint32_t api_set_stream_source_freq(d3d_device *d, uint32_t n, uin
     return D3D_OK;
 }
 
-static inline uint32_t api_set_indices(d3d_device *d, uint32_t buffer)
+static inline uint32_t api_set_indices(d3d_device *d, gva_t buffer)
 {
     if (d->recording) { d3d_ref_set(&d->recording->state.indices, host_or_null(buffer)); d->recording->rec_indices = 1; return D3D_OK; }
     if (bound_indices != buffer) {
@@ -989,7 +1039,7 @@ static inline uint32_t api_set_indices(d3d_device *d, uint32_t buffer)
 }
 
 /* Set*ShaderConstantF: start + count is checked in 32 bits, as before. */
-static inline uint32_t api_set_vs_constants(d3d_device *d, uint32_t start, uint32_t data, uint32_t count)
+static inline uint32_t api_set_vs_constants(d3d_device *d, uint32_t start, gva_t data, uint32_t count)
 {
     d3d_state *s = target_state(d);
     if (start + count > 256) return D3DERR_INVALIDCALL;
@@ -1001,7 +1051,7 @@ static inline uint32_t api_set_vs_constants(d3d_device *d, uint32_t start, uint3
     return D3D_OK;
 }
 
-static inline uint32_t api_set_ps_constants(d3d_device *d, uint32_t start, uint32_t data, uint32_t count)
+static inline uint32_t api_set_ps_constants(d3d_device *d, uint32_t start, gva_t data, uint32_t count)
 {
     d3d_state *s = target_state(d);
     if (start + count > 224) return D3DERR_INVALIDCALL;
@@ -1018,7 +1068,7 @@ COM_METHOD(dev, SetRenderState, 3) { return api_set_render_state(DEV, ARG(1), AR
 COM_METHOD(dev, GetRenderState, 3)
 {
     uint32_t state = ARG(1);
-    MEM32(ARG(2)) = state < 256 ? DEV->st.rs[state] : 0;
+    MEM32(ARGP(2)) = state < 256 ? DEV->st.rs[state] : 0;
     return D3D_OK;
 }
 
@@ -1027,26 +1077,27 @@ void d3d_bound_check(d3d_device *d);
 void d3d_bound_check(d3d_device *d)
 {
     static uint32_t reported;
-    const uint32_t *const guests[] = { bound_texture, bound_stream, &bound_indices, &bound_decl, &bound_vs, &bound_ps };
+    const gva_t *const guests[] = { bound_texture, bound_stream, &bound_indices, &bound_decl, &bound_vs, &bound_ps };
     static const uint8_t counts[] = { 20, 16, 1, 1, 1, 1 };
     void *const *const slots[] = { d->st.textures, d->st.streams, &d->st.indices, &d->st.decl, &d->st.vs, &d->st.ps };
     for (unsigned kind = 0; kind < 6; ++kind)
         for (unsigned i = 0; i < counts[kind]; ++i) {
             const void_com_object *o = (const void_com_object *)slots[kind][i];
-            const uint32_t guest = o ? o->guest : 0, known = guests[kind][i];
+            const gva_t guest = o ? o->guest : 0, known = guests[kind][i];
             if (known != BOUND_UNKNOWN && known != guest && reported++ < 16)
-                void_log("[rt] bound check: slot kind %u index %u holds guest %08X, the setter compares %08X", kind, i, guest, known);
+                void_log("[rt] bound check: slot kind %u index %u holds guest %08llX, the setter compares %08llX", kind, i,
+                         (unsigned long long)guest, (unsigned long long)known);
         }
 }
 
 /* ---------------------------------------------------------- state blocks */
-uint32_t d3d_stateblock_create(d3d_device *dev, uint32_t type);
+gva_t d3d_stateblock_create(d3d_device *dev, uint32_t type);
 void d3d_stateblock_capture(d3d_stateblock *sb);
 
 COM_METHOD(dev, CreateStateBlock, 3)
 {
-    uint32_t sb = d3d_stateblock_create(DEV, ARG(1));
-    MEM32(ARG(2)) = sb;
+    gva_t sb = d3d_stateblock_create(DEV, ARG(1));
+    GSTORE_PTR(ARGP(2), sb);
     return sb ? D3D_OK : D3DERR_INVALIDCALL;
 }
 
@@ -1054,7 +1105,7 @@ COM_METHOD(dev, BeginStateBlock, 1)
 {
     d3d_device *d = DEV;
     if (d->recording) return D3DERR_INVALIDCALL;
-    uint32_t guest = d3d_stateblock_create(d, 0);   /* empty: records nothing yet */
+    gva_t guest = d3d_stateblock_create(d, 0);   /* empty: records nothing yet */
     d->recording = (d3d_stateblock *)void_com_host(guest);
     /* Values start from the device's (only recorded items are applied);
      * object slots start empty: the block holds references only on the
@@ -1071,13 +1122,13 @@ COM_METHOD(dev, EndStateBlock, 2)
 {
     d3d_device *d = DEV;
     if (!d->recording) return D3DERR_INVALIDCALL;
-    MEM32(ARG(1)) = d->recording->com.guest;
+    GSTORE_PTR(ARGP(1), d->recording->com.guest);
     d->recording = NULL;
     return D3D_OK;
 }
 
 COM_METHOD(dev, SetClipStatus, 2) { return D3D_OK; }
-COM_METHOD(dev, GetClipStatus, 2) { MEM32(ARG(1)) = 0; MEM32(ARG(1) + 4) = 0; return D3D_OK; }
+COM_METHOD(dev, GetClipStatus, 2) { MEM32(ARGP(1)) = 0; MEM32(ARGP(1) + 4) = 0; return D3D_OK; }
 
 COM_METHOD(dev, GetTexture, 3)
 {
@@ -1085,7 +1136,7 @@ COM_METHOD(dev, GetTexture, 3)
     int slot = sampler_slot(ARG(1));
     void_com_object *t = slot >= 0 ? (void_com_object *)d->st.textures[slot] : NULL;
     if (t) void_com_addref(t);
-    MEM32(ARG(2)) = t ? t->guest : 0;
+    GSTORE_PTR(ARGP(2), t ? t->guest : 0);
     return D3D_OK;
 }
 
@@ -1094,16 +1145,16 @@ COM_METHOD(dev, SetTexture, 3)
     d3d_device *d = DEV;
     if (d3d_trace_active()) {
         int slot = sampler_slot(ARG(1));
-        d3d_texture *t = (d3d_texture *)host_or_null(ARG(2));
-        void_log("[trace] SetTexture(%u -> slot %d, %08X: %ux%u fmt %u)%s", ARG(1), slot, ARG(2), t ? t->width : 0,
-            t ? t->height : 0, t ? t->format : 0, d->recording ? " recording" : "");
+        d3d_texture *t = (d3d_texture *)host_or_null(ARGP(2));
+        void_log("[trace] SetTexture(%u -> slot %d, %08llX: %ux%u fmt %u)%s", ARG(1), slot, (unsigned long long)ARGP(2),
+            t ? t->width : 0, t ? t->height : 0, t ? t->format : 0, d->recording ? " recording" : "");
     }
-    return api_set_texture(d, ARG(1), ARG(2));
+    return api_set_texture(d, ARG(1), ARGP(2));
 }
 
 COM_METHOD(dev, GetTextureStageState, 4)
 {
-    MEM32(ARG(3)) = (ARG(1) < 8 && ARG(2) < 33) ? DEV->st.tss[ARG(1)][ARG(2)] : 0;
+    MEM32(ARGP(3)) = (ARG(1) < 8 && ARG(2) < 33) ? DEV->st.tss[ARG(1)][ARG(2)] : 0;
     return D3D_OK;
 }
 
@@ -1120,23 +1171,23 @@ COM_METHOD(dev, SetTextureStageState, 4)
 COM_METHOD(dev, GetSamplerState, 4)
 {
     int slot = sampler_slot(ARG(1));
-    MEM32(ARG(3)) = (slot >= 0 && ARG(2) < 14) ? DEV->st.ss[slot][ARG(2)] : 0;
+    MEM32(ARGP(3)) = (slot >= 0 && ARG(2) < 14) ? DEV->st.ss[slot][ARG(2)] : 0;
     return D3D_OK;
 }
 
 COM_METHOD(dev, SetSamplerState, 4) { return api_set_sampler_state(DEV, ARG(1), ARG(2), ARG(3)); }
 
-COM_METHOD(dev, ValidateDevice, 2) { if (ARG(1)) MEM32(ARG(1)) = 1; return D3D_OK; }
+COM_METHOD(dev, ValidateDevice, 2) { if (ARGP(1)) MEM32(ARGP(1)) = 1; return D3D_OK; }
 COM_METHOD(dev, SetPaletteEntries, 3) { return D3D_OK; }
 COM_METHOD(dev, GetPaletteEntries, 3) { return D3DERR_INVALIDCALL; }
 COM_METHOD(dev, SetCurrentTexturePalette, 2) { return D3D_OK; }
-COM_METHOD(dev, GetCurrentTexturePalette, 2) { MEM32(ARG(1)) = 0; return D3D_OK; }
+COM_METHOD(dev, GetCurrentTexturePalette, 2) { MEM32(ARGP(1)) = 0; return D3D_OK; }
 
 COM_METHOD(dev, SetScissorRect, 2)
 {
     d3d_device *d = DEV;
     d3d_state *s = target_state(d);
-    uint32_t r = ARG(1);
+    gva_t r = ARGP(1);
     s->scissor[0] = MEM32(r); s->scissor[1] = MEM32(r + 4);
     s->scissor[2] = MEM32(r + 8) - MEM32(r); s->scissor[3] = MEM32(r + 12) - MEM32(r + 4);
     DIRTY(d, s->scissor);
@@ -1147,7 +1198,7 @@ COM_METHOD(dev, SetScissorRect, 2)
 COM_METHOD(dev, GetScissorRect, 2)
 {
     d3d_device *d = DEV;
-    uint32_t r = ARG(1);
+    gva_t r = ARGP(1);
     MEM32(r) = d->st.scissor[0]; MEM32(r + 4) = d->st.scissor[1];
     MEM32(r + 8) = d->st.scissor[0] + d->st.scissor[2]; MEM32(r + 12) = d->st.scissor[1] + d->st.scissor[3];
     return D3D_OK;
@@ -1156,8 +1207,14 @@ COM_METHOD(dev, GetScissorRect, 2)
 COM_METHOD(dev, SetSoftwareVertexProcessing, 2) { return D3D_OK; }
 COM_METHOD(dev, GetSoftwareVertexProcessing, 1) { return 0; }
 COM_METHOD(dev, SetNPatchMode, 2) { return D3D_OK; }
+#ifdef VOID_D3D9_HOST64
+/* float return value: xmm0. */
+static void dev_GetNPatchMode(void) { memset(&void_d3d64_cpu->xmm[0], 0, sizeof void_d3d64_cpu->xmm[0]); }
+#else
 /* float return value: ST0. */
 static void dev_GetNPatchMode(void) { g_st[0] = 0.0; fp_push_impl(g_st, &g_fp_top, 0.0); g_esp += 8; }
+#endif
+
 
 /* ----------------------------------------------------------------- draws */
 static uint32_t vertex_count_for(uint32_t primitive, uint32_t count)
@@ -1202,24 +1259,24 @@ static inline void unbind_up_stream(d3d_device *d)
 }
 
 /* The UP draws; `device` is the guest device (the post effects' hook). */
-static inline uint32_t api_draw_primitive_up(d3d_device *d, uint32_t device, uint32_t primitive, uint32_t count, uint32_t data, uint32_t stride)
+static inline uint32_t api_draw_primitive_up(d3d_device *d, gva_t device, uint32_t primitive, uint32_t count, gva_t data, uint32_t stride)
 {
     if (!count) return D3D_OK;
-    extern int void_postfx_draw(uint32_t,unsigned,const uint32_t*,uint32_t*);
-    uint32_t filtered,args[]={primitive,count,data,stride};
+    extern int void_postfx_draw(gva_t,unsigned,const uint32_t*,uint32_t*);
+    uint32_t filtered,args[]={primitive,count,(uint32_t)data,stride};
     if(!void_postfx_draw(device,83,args,&filtered))
         d3d_gl_draw(d, primitive, 0, vertex_count_for(primitive, count), count, 0, 0, 0, 0, GPTR(data), stride, NULL, 0);
     unbind_up_stream(d);
     return D3D_OK;
 }
 
-static inline uint32_t api_draw_indexed_primitive_up(d3d_device *d, uint32_t device, uint32_t primitive, uint32_t min_index, uint32_t vertices,
-    uint32_t count, uint32_t indices, uint32_t index_format, uint32_t data, uint32_t stride)
+static inline uint32_t api_draw_indexed_primitive_up(d3d_device *d, gva_t device, uint32_t primitive, uint32_t min_index, uint32_t vertices,
+    uint32_t count, gva_t indices, uint32_t index_format, gva_t data, uint32_t stride)
 {
     if (!count) return D3D_OK;
     (void)vertices;
-    extern int void_postfx_draw(uint32_t,unsigned,const uint32_t*,uint32_t*);
-    uint32_t filtered,args[]={primitive,min_index,vertices,count,indices,index_format,data,stride};
+    extern int void_postfx_draw(gva_t,unsigned,const uint32_t*,uint32_t*);
+    uint32_t filtered,args[]={primitive,min_index,vertices,count,(uint32_t)indices,index_format,(uint32_t)data,stride};
     if(!void_postfx_draw(device,84,args,&filtered))
         d3d_gl_draw(d, primitive, 0, vertex_count_for(primitive, count), count, 1, 0, 0, min_index, GPTR(data), stride,
             GPTR(indices), index_format == 102);
@@ -1232,48 +1289,50 @@ static inline uint32_t api_draw_indexed_primitive_up(d3d_device *d, uint32_t dev
 COM_METHOD(dev, DrawPrimitiveUP, 5)
 {
     d3d_device *d = DEV;
-    uint32_t primitive = ARG(1), count = ARG(2), data = ARG(3), stride = ARG(4);
+    uint32_t primitive = ARG(1), count = ARG(2), stride = ARG(4);
+    gva_t data = ARGP(3);
     return api_draw_primitive_up(d, THIS_, primitive, count, data, stride);
 }
 
 COM_METHOD(dev, DrawIndexedPrimitiveUP, 9)
 {
     d3d_device *d = DEV;
-    uint32_t primitive = ARG(1), min_index = ARG(2), vertices = ARG(3), count = ARG(4), indices = ARG(5);
-    uint32_t index_format = ARG(6), data = ARG(7), stride = ARG(8);
+    uint32_t primitive = ARG(1), min_index = ARG(2), vertices = ARG(3), count = ARG(4);
+    uint32_t index_format = ARG(6), stride = ARG(8);
+    gva_t indices = ARGP(5), data = ARGP(7);
     return api_draw_indexed_primitive_up(d, THIS_, primitive, min_index, vertices, count, indices, index_format, data, stride);
 }
 
 COM_METHOD(dev, ProcessVertices, 7) { void_log("[d3d9] ProcessVertices unsupported"); return D3DERR_INVALIDCALL; }
 
-uint32_t d3d_decl_create(d3d_device *dev, uint32_t elements, uint32_t fvf);
+gva_t d3d_decl_create(d3d_device *dev, gva_t elements, uint32_t fvf);
 COM_METHOD(dev, CreateVertexDeclaration, 3)
 {
-    uint32_t decl = d3d_decl_create(DEV, ARG(1), 0);
-    MEM32(ARG(2)) = decl;
+    gva_t decl = d3d_decl_create(DEV, ARGP(1), 0);
+    GSTORE_PTR(ARGP(2), decl);
     return decl ? D3D_OK : D3DERR_INVALIDCALL;
 }
 
-COM_METHOD(dev, SetVertexDeclaration, 2) { return api_set_vertex_declaration(DEV, ARG(1)); }
+COM_METHOD(dev, SetVertexDeclaration, 2) { return api_set_vertex_declaration(DEV, ARGP(1)); }
 
 COM_METHOD(dev, GetVertexDeclaration, 2)
 {
     d3d_device *d = DEV;
     void_com_object *o = (void_com_object *)d->st.decl;
     if (o) void_com_addref(o);
-    MEM32(ARG(1)) = o ? o->guest : 0;
+    GSTORE_PTR(ARGP(1), o ? o->guest : 0);
     return D3D_OK;
 }
 
 /* SetFVF selects an implicit declaration built from the FVF code. */
-static struct { uint32_t fvf; uint32_t guest; } fvf_decls[64];
+static struct { uint32_t fvf; gva_t guest; } fvf_decls[64];
 static int fvf_decl_count;
 
 /* The implicit declaration of an FVF code (cached; the cache owns the
  * creation reference). */
 static void *fvf_declaration(d3d_device *d, uint32_t fvf)
 {
-    uint32_t guest = 0;
+    gva_t guest = 0;
     for (int i = 0; i < fvf_decl_count; ++i) if (fvf_decls[i].fvf == fvf) guest = fvf_decls[i].guest;
     if (!guest) {
         guest = d3d_decl_create(d, 0, fvf);
@@ -1308,48 +1367,48 @@ COM_METHOD(dev, SetFVF, 2)
     return D3D_OK;
 }
 
-COM_METHOD(dev, GetFVF, 2) { MEM32(ARG(1)) = DEV->st.fvf; return D3D_OK; }
+COM_METHOD(dev, GetFVF, 2) { MEM32(ARGP(1)) = DEV->st.fvf; return D3D_OK; }
 
 COM_METHOD(dev, CreateVertexShader, 3)
 {
-    d3d_shader *s = d3d_shader_create(DEV, 0, ARG(1));
-    if (!s) { MEM32(ARG(2)) = 0; return D3DERR_INVALIDCALL; }
-    MEM32(ARG(2)) = d3d_wrap_shader(s);
+    d3d_shader *s = d3d_shader_create(DEV, 0, ARGP(1));
+    if (!s) { GSTORE_PTR(ARGP(2), 0); return D3DERR_INVALIDCALL; }
+    GSTORE_PTR(ARGP(2), d3d_wrap_shader(s));
     return D3D_OK;
 }
 
-COM_METHOD(dev, SetVertexShader, 2) { return api_set_vertex_shader(DEV, ARG(1)); }
+COM_METHOD(dev, SetVertexShader, 2) { return api_set_vertex_shader(DEV, ARGP(1)); }
 
 COM_METHOD(dev, GetVertexShader, 2)
 {
     void_com_object *o = (void_com_object *)DEV->st.vs;
     if (o) void_com_addref(o);
-    MEM32(ARG(1)) = o ? o->guest : 0;
+    GSTORE_PTR(ARGP(1), o ? o->guest : 0);
     return D3D_OK;
 }
 
 extern uint32_t d3d_constant_generation;
 #define CONST_SET(field, rec, limit, width) do { \
     d3d_device *d = DEV; d3d_state *s = target_state(d); \
-    uint32_t start = ARG(1), data = ARG(2), count = ARG(3); \
+    uint32_t start = ARG(1), count = ARG(3); gva_t data = ARGP(2); \
     if (start + count > (limit)) return D3DERR_INVALIDCALL; \
     memcpy(&s->field[start], GPTR(data), (size_t)count * (width)); \
     d3d_rt_dirty(d, &s->field[start], (size_t)count * (width)); \
     if (d->recording) for (uint32_t i = 0; i < count; ++i) d->recording->rec[start + i] = 1; \
     d->constants_dirty = 1; return D3D_OK; } while (0)
 #define CONST_GET(field, limit, width) do { \
-    d3d_device *d = DEV; uint32_t start = ARG(1), data = ARG(2), count = ARG(3); \
+    d3d_device *d = DEV; uint32_t start = ARG(1), count = ARG(3); gva_t data = ARGP(2); \
     if (start + count > (limit)) return D3DERR_INVALIDCALL; \
     memcpy(GPTR(data), &d->st.field[start], (size_t)count * (width)); return D3D_OK; } while (0)
 
-COM_METHOD(dev, SetVertexShaderConstantF, 4) { return api_set_vs_constants(DEV, ARG(1), ARG(2), ARG(3)); }
+COM_METHOD(dev, SetVertexShaderConstantF, 4) { return api_set_vs_constants(DEV, ARG(1), ARGP(2), ARG(3)); }
 COM_METHOD(dev, GetVertexShaderConstantF, 4) { CONST_GET(vs_f, 256, 16); }
 COM_METHOD(dev, SetVertexShaderConstantI, 4) { CONST_SET(vs_i, rec_vs_i, 16, 16); }
 COM_METHOD(dev, GetVertexShaderConstantI, 4) { CONST_GET(vs_i, 16, 16); }
 COM_METHOD(dev, SetVertexShaderConstantB, 4) { CONST_SET(vs_b, rec_vs_b, 16, 4); }
 COM_METHOD(dev, GetVertexShaderConstantB, 4) { CONST_GET(vs_b, 16, 4); }
 
-COM_METHOD(dev, SetStreamSource, 5) { return api_set_stream_source(DEV, ARG(1), ARG(2), ARG(3), ARG(4)); }
+COM_METHOD(dev, SetStreamSource, 5) { return api_set_stream_source(DEV, ARG(1), ARGP(2), ARG(3), ARG(4)); }
 
 COM_METHOD(dev, GetStreamSource, 5)
 {
@@ -1358,46 +1417,48 @@ COM_METHOD(dev, GetStreamSource, 5)
     if (n >= 16) return D3DERR_INVALIDCALL;
     void_com_object *o = (void_com_object *)d->st.streams[n];
     if (o) void_com_addref(o);
-    MEM32(ARG(2)) = o ? o->guest : 0;
-    MEM32(ARG(3)) = d->st.stream_offset[n];
-    MEM32(ARG(4)) = d->st.stream_stride[n];
+    GSTORE_PTR(ARGP(2), o ? o->guest : 0);
+    MEM32(ARGP(3)) = d->st.stream_offset[n];
+    MEM32(ARGP(4)) = d->st.stream_stride[n];
     return D3D_OK;
 }
 
 COM_METHOD(dev, SetStreamSourceFreq, 3) { return api_set_stream_source_freq(DEV, ARG(1), ARG(2)); }
-COM_METHOD(dev, GetStreamSourceFreq, 3) { MEM32(ARG(2)) = ARG(1) < 16 ? DEV->st.stream_freq[ARG(1)] : 1; return D3D_OK; }
+COM_METHOD(dev, GetStreamSourceFreq, 3) { MEM32(ARGP(2)) = ARG(1) < 16 ? DEV->st.stream_freq[ARG(1)] : 1; return D3D_OK; }
 
-COM_METHOD(dev, SetIndices, 2) { return api_set_indices(DEV, ARG(1)); }
+COM_METHOD(dev, SetIndices, 2) { return api_set_indices(DEV, ARGP(1)); }
 
 COM_METHOD(dev, GetIndices, 2)
 {
     void_com_object *o = (void_com_object *)DEV->st.indices;
     if (o) void_com_addref(o);
-    MEM32(ARG(1)) = o ? o->guest : 0;
+    GSTORE_PTR(ARGP(1), o ? o->guest : 0);
     return D3D_OK;
 }
 
 COM_METHOD(dev, CreatePixelShader, 3)
 {
+#ifndef VOID_D3D9_HOST64
     if (getenv("VOID_TRACE_PSDB")) {
         /* RendererD3D's shader database loader (16255330): database, key at [ebp + 8], [ebp + 0xC]. */
         uint32_t k = (g_icall_trace_idx - 1) & (ICALL_TRACE_SIZE - 1);
         if (g_icall_from[k] == 0x16255330u)
             void_log("[psdb] db %08X key %08X code %08X first %08X", MEM32(g_ebp + 8), MEM32(g_ebp + 0xC), ARG(1), MEM32(ARG(1)));
     }
-    d3d_shader *s = d3d_shader_create(DEV, 1, ARG(1));
-    if (!s) { MEM32(ARG(2)) = 0; return D3DERR_INVALIDCALL; }
-    MEM32(ARG(2)) = d3d_wrap_shader(s);
+#endif
+    d3d_shader *s = d3d_shader_create(DEV, 1, ARGP(1));
+    if (!s) { GSTORE_PTR(ARGP(2), 0); return D3DERR_INVALIDCALL; }
+    GSTORE_PTR(ARGP(2), d3d_wrap_shader(s));
     return D3D_OK;
 }
 
-COM_METHOD(dev, SetPixelShader, 2) { return api_set_pixel_shader(DEV, ARG(1)); }
+COM_METHOD(dev, SetPixelShader, 2) { return api_set_pixel_shader(DEV, ARGP(1)); }
 
 COM_METHOD(dev, GetPixelShader, 2)
 {
     void_com_object *o = (void_com_object *)DEV->st.ps;
     if (o) void_com_addref(o);
-    MEM32(ARG(1)) = o ? o->guest : 0;
+    GSTORE_PTR(ARGP(1), o ? o->guest : 0);
     return D3D_OK;
 }
 
@@ -1405,11 +1466,11 @@ COM_METHOD(dev, SetPixelShaderConstantF, 4)
 {
     if (d3d_trace_active()) {
         uint32_t k = (g_icall_trace_idx - 1) & (ICALL_TRACE_SIZE - 1);
-        const float *f = (const float *)GPTR(ARG(2));
+        const float *f = (const float *)GPTR(ARGP(2));
         void_log("[trace] SetPixelShaderConstantF(c%u x%u) = (%g %g %g %g) from %08X", ARG(1), ARG(3),
             f[0], f[1], f[2], f[3], g_icall_from[k]);
     }
-    return api_set_ps_constants(DEV, ARG(1), ARG(2), ARG(3));
+    return api_set_ps_constants(DEV, ARG(1), ARGP(2), ARG(3));
 }
 COM_METHOD(dev, GetPixelShaderConstantF, 4) { CONST_GET(ps_f, 224, 16); }
 COM_METHOD(dev, SetPixelShaderConstantI, 4) { CONST_SET(ps_i, rec_ps_i, 16, 16); }
@@ -1421,7 +1482,7 @@ COM_METHOD(dev, DrawRectPatch, 4) { return D3DERR_INVALIDCALL; }
 COM_METHOD(dev, DrawTriPatch, 4) { return D3DERR_INVALIDCALL; }
 COM_METHOD(dev, DeletePatch, 2) { return D3D_OK; }
 
-uint32_t d3d_query_create(d3d_device *dev, uint32_t type);
+gva_t d3d_query_create(d3d_device *dev, uint32_t type);
 COM_METHOD(dev, CreateQuery, 3)
 {
     uint32_t type = ARG(1);
@@ -1429,8 +1490,8 @@ COM_METHOD(dev, CreateQuery, 3)
         VLOG("[d3d9] CreateQuery(%u): unsupported", type);
         return D3DERR_NOTAVAILABLE;
     }
-    if (!ARG(2)) return D3D_OK;                           /* support check */
-    MEM32(ARG(2)) = d3d_query_create(DEV, type);
+    if (!ARGP(2)) return D3D_OK;                          /* support check */
+    GSTORE_PTR(ARGP(2), d3d_query_create(DEV, type));
     return D3D_OK;
 }
 
@@ -1464,11 +1525,11 @@ static const void_fn device_methods[119] = {
 };
 static void_com_class device_class = { "IDirect3DDevice9", 119, device_methods, 0 };
 
-uint32_t d3d_swapchain_create(d3d_device *dev);
+gva_t d3d_swapchain_create(d3d_device *dev);
 
 static void device_destroy(void_com_object *o)
 {
-    extern void void_postfx_reset(uint32_t);
+    extern void void_postfx_reset(gva_t);
     void_postfx_reset(o->guest);
     /* shortcut: external resources must be released first, add child-to-device lifetime references when needed. */
     d3d_device *d = (d3d_device *)o;
@@ -1491,7 +1552,7 @@ static void device_destroy(void_com_object *o)
     void_log("[d3d9] device released");
 }
 
-uint32_t d3d_device_create(uint32_t d3d9, uint32_t window, uint32_t behavior, uint32_t pp, uint32_t *out)
+uint32_t d3d_device_create(gva_t d3d9, gva_t window, uint32_t behavior, gva_t pp, gva_t *out)
 {
     *out = 0;
     if (g_d3d_device) { void_log("[d3d9] a second device is not supported"); return D3DERR_NOTAVAILABLE; }
@@ -1504,24 +1565,26 @@ uint32_t d3d_device_create(uint32_t d3d9, uint32_t window, uint32_t behavior, ui
     dev->d3d9 = d3d9;
     dev->window = window;
     dev->behavior = behavior;
-    for (int i = 0; i < 14; ++i) dev->pp[i] = MEM32(pp + 4u * (uint32_t)i);
+    pp_read(dev, pp);
     if (!dev->pp[2]) dev->pp[2] = 22;
-    if (!dev->pp[7]) dev->pp[7] = window;
+    if (!dev->pp_window) { dev->pp_window = window; dev->pp[7] = (uint32_t)window; }
     d3d_gl_set_present_interval(dev->pp[13]);
-    void_log("[d3d9] CreateDevice window=%08X behavior=%08X backbuffer=%ux%u format=%u count=%u ms=%u swap=%u "
+    void_log("[d3d9] CreateDevice window=%08llX behavior=%08X backbuffer=%ux%u format=%u count=%u ms=%u swap=%u "
         "windowed=%u autodepth=%u/%u flags=%08X refresh=%u interval=%08X",
-        window, behavior, dev->pp[0], dev->pp[1], dev->pp[2], dev->pp[3], dev->pp[4], dev->pp[6], dev->pp[8],
+        (unsigned long long)window, behavior, dev->pp[0], dev->pp[1], dev->pp[2], dev->pp[3], dev->pp[4], dev->pp[6], dev->pp[8],
         dev->pp[9], dev->pp[10], dev->pp[11], dev->pp[12], dev->pp[13]);
     /* Without D3DCREATE_FPU_PRESERVE, Direct3D puts the creating thread's x87
        in single precision, round to nearest; the guest's arithmetic follows
        (fp_pc in recomp_types.h) so its results keep the original's bits. */
+#ifndef VOID_D3D9_HOST64        /* x64 code does its float arithmetic in SSE, which this does not touch */
     if (!(behavior & 2u)) { g_fpu_cw &= (uint16_t)~0x0F00u; fp_cw_masks(g_fpu_cw); }
+#endif
     g_d3d_device = dev;
     *out = void_com_wrap(&dev->com, &device_class, 0);
     dev->com.destroy = device_destroy;
     void_com_addref((void_com_object *)void_com_host(d3d9));
     make_backbuffer(dev);
-    for (int i = 0; i < 14; ++i) MEM32(pp + 4u * (uint32_t)i) = dev->pp[i];
+    d3d_pp_write(dev, pp);
     default_state(dev, &dev->st);
     bound_clear();
     set_default_viewport(dev, dev->backbuffer);
@@ -1530,6 +1593,7 @@ uint32_t d3d_device_create(uint32_t d3d9, uint32_t window, uint32_t behavior, ui
     return D3D_OK;
 }
 
+#ifndef VOID_D3D9_HOST64
 /* Run through guest COM entries so the on-device check covers their stack ABI. */
 void d3d_device_lifecycle_selftest(void)
 {
@@ -1580,6 +1644,8 @@ void d3d_device_lifecycle_selftest(void)
     void_gfree(pp); void_gfree(out);
     void_log("[selftest] D3D9 create, FVF, clear, reset, release, recreate, input sizes and parent references PASS");
 }
+#endif
+
 
 /* Index of the next set flag at or after i (n if none), skipping eight clear
  * flags a step: a block records a handful of the ~1,900 states it could. */

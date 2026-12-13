@@ -39,6 +39,8 @@ static void host64_log(const char *format, ...) {
     if (g_log_file) { fputs(line, g_log_file); fflush(g_log_file); }
 }
 #define HOST64_LOG(...) host64_log(__VA_ARGS__)
+/* One line for the log, without its newline (the Direct3D 9 on OpenGL ES files log this way). */
+void void_host64_log_line(const char *line) { host64_log("%s\n", line); }
 #define HOST64_BEFORE_EXIT() usleep(300000)       /* the stderr forwarder is a thread */
 
 /* userdata/PORT_CRASH_FILE: why the game stopped, in one line, for a crash monitor in another process (the game's
@@ -122,6 +124,19 @@ int void_android_render_ready(void) {
     pthread_mutex_unlock(&window_lock);
     return ready;
 }
+/* What the OpenGL ES renderer asks the window system (host64_d3d9gl.c). */
+void void_input_screen_size(int *w, int *h) { *w = g_screen_w; *h = g_screen_h; }
+int void_android_display_size(int *w, int *h) {
+    pthread_mutex_lock(&window_lock);
+    *w = display_width; *h = display_height;
+    pthread_mutex_unlock(&window_lock);
+    return *w > 0 && *h > 0;
+}
+static char gpu_strings[512];
+void void_android_gpu_strings(const char *renderer, const char *version) {
+    snprintf(gpu_strings, sizeof gpu_strings, "%s\n%s", renderer ? renderer : "", version ? version : "");
+}
+
 void *void_android_window_current(uint32_t *serial, int wait) {
     pthread_mutex_lock(&window_lock);
     while (wait && !window) pthread_cond_wait(&window_cond, &window_lock);
@@ -291,9 +306,11 @@ JNIEXPORT jint JNICALL PORT_JNI(GameActivity, nativeStart)(JNIEnv *env, jclass t
     if (game_started) return 0;
     const char *mode = (*env)->GetStringUTFChars(env, renderer, NULL);
     if (!mode) return ENOMEM;
-    int turnip = !strcmp(mode, "dxvk-turnip"), valid = !strcmp(mode, "dxvk") || turnip;
+    int turnip = !strcmp(mode, "dxvk-turnip"), gles = !strcmp(mode, "gles");
+    int valid = !strcmp(mode, "dxvk") || turnip || gles;
     (*env)->ReleaseStringUTFChars(env, renderer, mode);
-    if (!valid) return EINVAL;                              /* the 64-bit host renders through DXVK only */
+    if (!valid) return EINVAL;
+    setenv("VOID_RENDERER", gles ? "gles" : "dxvk", 1);    /* Direct3DCreate9 (host64_d3d9.c) picks the renderer by it */
     char text[16];
     snprintf(text, sizeof text, "%d", render_width);  setenv("VOID_RENDER_WIDTH", text, 1);
     snprintf(text, sizeof text, "%d", render_height); setenv("VOID_RENDER_HEIGHT", text, 1);
@@ -334,6 +351,11 @@ JNIEXPORT jint JNICALL PORT_JNI(GameActivity, nativeStart)(JNIEnv *env, jclass t
     int error = part_folder(game_dir, sizeof game_dir, "PORT_PART_GAME", PORT_GAME_STORAGE "/game");
     if (!error) error = part_folder(images_dir, sizeof images_dir, "PORT_PART_IMAGES", PORT_GAME_STORAGE "/images");
     if (error) return error;
+    if (gles) {
+        uint64_t lowest = UINT64_MAX;
+        for (size_t i = 0; i < NMODS; i++) if (mods[i].base < lowest) lowest = mods[i].base;
+        void_d3d9gl64_setup(data_dir, lowest == UINT64_MAX ? 0 : lowest);
+    }
     void_input64_attach();                                  /* GetMessage waits for the keys nativeKey posts */
     pthread_attr_t attr;
     pthread_attr_init(&attr);
@@ -374,7 +396,7 @@ JNIEXPORT jboolean JNICALL PORT_JNI(GameActivity, nativeGamepad)(JNIEnv *env, jc
 
 JNIEXPORT jstring JNICALL PORT_JNI(GameActivity, nativeGpuStrings)(JNIEnv *env, jclass type) {
     (void)type;
-    return (*env)->NewStringUTF(env, "\n");
+    return (*env)->NewStringUTF(env, gpu_strings[0] ? gpu_strings : "\n");
 }
 
 JNIEXPORT jlong JNICALL PORT_JNI(GameActivity, nativeFrameTimes)(JNIEnv *env, jclass type, jintArray out) {

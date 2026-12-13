@@ -210,6 +210,11 @@ uint64_t void_modules64_resolve(const char *dll, const char *name);
 uint64_t void_hle64_dynamic(const char *dll, const char *name);
 /* Direct3D 9 (host64_d3d9.c): Direct3DCreate9 and the guest's COM objects over the native bridge. */
 void void_d3d9_64_register(void);
+/* Direct3D 9 on OpenGL ES (host64_d3d9gl.c and the shared d3d9_*.c), for VOID_RENDERER=gles: the data folder, the
+ * lowest guest address in use (pointers below it are reported as bad), then Direct3DCreate9 through it. */
+void void_d3d9gl64_setup(const char *data_dir, uint64_t lowest_guest);
+uint64_t void_d3d9gl64_create9(CPU *c, uint32_t sdk);
+
 /* ---- guest threads and the host lock (host64_sched.c) ----
  * Guest threads run lifted code in parallel. Host state is guarded by one recursive host lock: dispatch() holds it
  * around every shim and void_call_guest64 drops it for the guest call. Blocking is "wait until ready(arg) is true"

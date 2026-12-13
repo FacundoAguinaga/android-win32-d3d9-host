@@ -8,7 +8,17 @@
 #ifndef VOID_D3D9_INTERNAL_H
 #define VOID_D3D9_INTERNAL_H
 
+#ifdef VOID_D3D9_HOST64
+#include "host64_d3d9gl.h"     /* the 64-bit host: Win64 arguments, 64-bit guest addresses */
+#else
 #include "com.h"
+/* A guest address, and the stores of one: 32 bits on this host (host64_d3d9gl.h has the 64-bit ones). */
+typedef uint32_t gva_t;
+#define ARGP(i) ARG(i)
+#define GSTORE_PTR(va, v) (MEM32(va) = (v))
+#define GUEST_PTR_BYTES 4u
+static inline uint32_t d3d_call_guest(gva_t va, int nargs, const gva_t *args) { return void_call_guest(va, nargs, args, 1); }
+#endif
 #include <GLES3/gl32.h>
 #include <GLES2/gl2ext.h>
 #include "../reference/mojoshader/mojoshader.h"
@@ -130,11 +140,12 @@ struct d3d_surface {
     d3d_texture *container;       /* owning texture (NULL for standalone) */
     uint32_t face, level;
     GLuint gl;                    /* standalone surfaces: own GL texture */
-    uint32_t sysmem;              /* SYSTEMMEM/SCRATCH: persistent guest storage */
+    gva_t sysmem;                 /* SYSTEMMEM/SCRATCH: persistent guest storage */
     uint32_t pitch;
     /* Lock state */
     int locked;
-    uint32_t lock_mem, lock_flags;
+    gva_t lock_mem;
+    uint32_t lock_flags;
     uint32_t lock_rect[4];
     int lock_whole;
 };
@@ -151,7 +162,7 @@ struct d3d_texture {
     uint32_t autogen_filter;
     int faces;
     d3d_surface **surfaces;       /* faces * levels, created on demand */
-    uint32_t *sysmem;             /* SYSTEMMEM/SCRATCH textures: per surface guest storage */
+    gva_t *sysmem;                /* SYSTEMMEM/SCRATCH textures: per surface guest storage */
     int mips_dirty;
     /* A converted texture: GPU-native blocks behind the original DXT format. */
     const d3d_native_format *native;
@@ -166,7 +177,7 @@ typedef struct d3d_buffer {
     int index;                    /* index buffer */
     uint32_t size, usage, pool, format;
     GLuint gl;
-    uint32_t shadow;              /* guest copy, what Lock returns */
+    gva_t shadow;                 /* guest copy, what Lock returns */
     int locks;
     uint32_t dirty_lo, dirty_hi;
     int discard_pending;
@@ -254,9 +265,13 @@ typedef struct d3d_stateblock {
 
 struct d3d_device {
     void_com_object com;
-    uint32_t d3d9;                /* parent IDirect3D9 guest object */
-    uint32_t window, behavior;
-    uint32_t pp[14];              /* D3DPRESENT_PARAMETERS */
+    gva_t d3d9;                   /* parent IDirect3D9 guest object */
+    gva_t window;
+    uint32_t behavior;
+    /* D3DPRESENT_PARAMETERS as 14 dwords, the x86 layout: pp[7] is hDeviceWindow (d3d_pp_read/write convert
+     * the x64 layout, where the window is 64 bits; pp_window keeps all of it there). */
+    uint32_t pp[14];
+    gva_t pp_window;
     d3d_surface *backbuffer;
     d3d_surface *auto_depth;
     d3d_surface *rt[4];
@@ -274,23 +289,23 @@ struct d3d_device {
     GLuint vao;
     /* Applied GL state cache. */
     struct gl_cache *gl;
-    uint32_t swapchain;           /* guest IDirect3DSwapChain9 */
+    gva_t swapchain;              /* guest IDirect3DSwapChain9 */
     uint32_t vs_sampler_base;     /* first GL unit used for vertex samplers */
 };
 
 /* d3d9_device.c */
 extern d3d_device *g_d3d_device;
-uint32_t d3d_wrap_surface(d3d_surface *s);
+gva_t d3d_wrap_surface(d3d_surface *s);
 d3d_surface *d3d_surface_new(d3d_device *dev, uint32_t w, uint32_t h, uint32_t format, uint32_t usage,
     uint32_t pool, uint32_t multisample);
 void d3d_surface_upload(d3d_surface *s);
 /* The object holding a surface's reference count: its texture, if it has one. */
 void_com_object *d3d_surface_owner(d3d_surface *s);
 GLuint d3d_surface_gl_texture(d3d_surface *s, GLenum *target, GLint *level, GLint *layer);
-uint32_t d3d_texture_surface(d3d_texture *t, uint32_t face, uint32_t level);
+gva_t d3d_texture_surface(d3d_texture *t, uint32_t face, uint32_t level);
 d3d_texture *d3d_texture_new(d3d_device *dev, uint32_t rtype, uint32_t w, uint32_t h, uint32_t d,
     uint32_t levels, uint32_t usage, uint32_t format, uint32_t pool);
-uint32_t d3d_wrap_texture(d3d_texture *t);
+gva_t d3d_wrap_texture(d3d_texture *t);
 void d3d_texture_level_size(d3d_texture *t, uint32_t level, uint32_t *w, uint32_t *h);
 void d3d_texture_upload_level(d3d_texture *t, uint32_t face, uint32_t level, const uint8_t *guest_data,
     uint32_t pitch);
@@ -324,18 +339,18 @@ void d3d_gl_apply_state(d3d_device *dev);
 int d3d_gl_draw(d3d_device *dev, uint32_t primitive, uint32_t start_vertex, uint32_t vertex_count,
     uint32_t prim_count, int indexed, uint32_t base_vertex, uint32_t start_index, uint32_t min_index,
     const void *up_vertices, uint32_t up_stride, const void *up_indices, int up_index32);
-void d3d_gl_clear(d3d_device *dev, uint32_t count, uint32_t rects, uint32_t flags, uint32_t color, float z, uint32_t stencil);
+void d3d_gl_clear(d3d_device *dev, uint32_t count, gva_t rects, uint32_t flags, uint32_t color, float z, uint32_t stencil);
 void d3d_gl_blit(d3d_surface *src, const uint32_t *src_rect, d3d_surface *dst, const uint32_t *dst_rect, uint32_t filter);
-void d3d_gl_read_surface(d3d_surface *src, uint32_t dst_mem, uint32_t dst_pitch);
+void d3d_gl_read_surface(d3d_surface *src, gva_t dst_mem, uint32_t dst_pitch);
 void d3d_gl_fill(d3d_surface *dst, const uint32_t *rect, uint32_t color);
 void d3d_gl_dump_frame(d3d_device *dev, const char *path);
 
 /* d3d9_shader.c */
-d3d_shader *d3d_shader_create(d3d_device *dev, int pixel, uint32_t bytecode);
-uint32_t d3d_wrap_shader(d3d_shader *s);
+d3d_shader *d3d_shader_create(d3d_device *dev, int pixel, gva_t bytecode);
+gva_t d3d_wrap_shader(d3d_shader *s);
 int d3d_shader_bind(d3d_device *dev, d3d_shader *vs, d3d_shader *ps, uint32_t *attribute_mask,
     int *attribute_usage, int *attribute_index, int *attribute_count, int *needs_bgra);
-uint32_t d3d_shader_bytecode_size(uint32_t va);
+uint32_t d3d_shader_bytecode_size(gva_t va);
 void d3d_shader_reset(void);
 
 /* d3d9_texel.c: logical RGBA texels */

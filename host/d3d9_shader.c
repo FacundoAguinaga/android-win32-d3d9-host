@@ -28,7 +28,13 @@ static const int8_t sm1_operands[] = {
      1,
 };
 
-uint32_t d3d_shader_bytecode_size(uint32_t va)
+#ifdef VOID_D3D9_HOST64
+#define GUEST_VA_END (~0ull >> 1)
+#else
+#define GUEST_VA_END 0x100000000ull
+#endif
+
+uint32_t d3d_shader_bytecode_size(gva_t va)
 {
     if (!va || (va & 3) || !void_vm_readable(va, 4)) return 0;
     uint32_t version = MEM32(va), type = version >> 16;
@@ -38,8 +44,8 @@ uint32_t d3d_shader_bytecode_size(uint32_t va)
     const uint32_t limit = 1u << 20;
     for (uint32_t offset = 1; offset < limit;) {
         uint64_t address = (uint64_t)va + 4ull * offset;
-        if (address + 4 > 0x100000000ull || !void_vm_readable((uint32_t)address, 4)) return 0;
-        uint32_t token = MEM32((uint32_t)address);
+        if (address + 4 > GUEST_VA_END || !void_vm_readable((gva_t)address, 4)) return 0;
+        uint32_t token = MEM32((gva_t)address);
         if (token == 0x0000FFFFu) return 4 * (offset + 1);
         if (token & 0x80000000u) return 0;
         uint32_t opcode = token & 0xFFFF;
@@ -64,8 +70,8 @@ uint32_t d3d_shader_bytecode_size(uint32_t va)
             }
         }
         uint32_t words = 1 + operands;
-        if (words > limit - offset || address + 4ull * words > 0x100000000ull ||
-            !void_vm_readable((uint32_t)address, 4 * words)) return 0;
+        if (words > limit - offset || address + 4ull * words > GUEST_VA_END ||
+            !void_vm_readable((gva_t)address, 4 * words)) return 0;
         offset += words;
     }
     return 0;
@@ -486,7 +492,7 @@ static uint8_t *with_synthetic_ctab(const uint8_t *code, uint32_t size, int pixe
     return out;
 }
 
-d3d_shader *d3d_shader_create(d3d_device *dev, int pixel, uint32_t bytecode)
+d3d_shader *d3d_shader_create(d3d_device *dev, int pixel, gva_t bytecode)
 {
     uint32_t size = d3d_shader_bytecode_size(bytecode);
     if (!size) { void_log("[d3d9] shader bytecode without end token"); return NULL; }
@@ -510,8 +516,8 @@ d3d_shader *d3d_shader_create(d3d_device *dev, int pixel, uint32_t bytecode)
     if (!s->parse || s->parse->error_count) {
         const uint32_t *w = (const uint32_t *)s->bytecode;
         uint32_t k = (g_icall_trace_idx - 1) & (ICALL_TRACE_SIZE - 1);   /* this COM call */
-        void_log("[d3d9] MojoShader failed on %s shader at %08X (caller %08X, %u bytes: %08X %08X %08X %08X): %s",
-            pixel ? "pixel" : "vertex", bytecode, g_icall_from[k], size, w[0], size > 4 ? w[1] : 0, size > 8 ? w[2] : 0,
+        void_log("[d3d9] MojoShader failed on %s shader at %08llX (caller %08X, %u bytes: %08X %08X %08X %08X): %s",
+            pixel ? "pixel" : "vertex", (unsigned long long)bytecode, g_icall_from[k], size, w[0], size > 4 ? w[1] : 0, size > 8 ? w[2] : 0,
             size > 12 ? w[3] : 0, s->parse && s->parse->error_count ? s->parse->errors[0].error : "no parse data");
         if (s->parse) MOJOSHADER_freeParseData(s->parse);
         free(s->bytecode);
@@ -528,12 +534,13 @@ d3d_shader *d3d_shader_create(d3d_device *dev, int pixel, uint32_t bytecode)
                     char path[1100];
                     snprintf(path, sizeof path, "%s/shaderdump", void_data_dir());
                     mkdir(path, 0775);
-                    snprintf(path, sizeof path, "%s/shaderdump/%s_%08X.bin", void_data_dir(), pixel ? "ps" : "vs", bytecode);
+                    snprintf(path, sizeof path, "%s/shaderdump/%s_%08llX.bin", void_data_dir(), pixel ? "ps" : "vs",
+                             (unsigned long long)bytecode);
                     FILE *f = fopen(path, "wb");
                     if (f) { fwrite(s->bytecode, 1, size, f); fclose(f); }
                     uint32_t k = (g_icall_trace_idx - 1) & (ICALL_TRACE_SIZE - 1);
-                    void_log("[d3d9] %s shader at %08X (caller %08X) has inputs sharing usage %d index %d: dumped to %s",
-                        pixel ? "pixel" : "vertex", bytecode, g_icall_from[k], s->parse->attributes[i].usage,
+                    void_log("[d3d9] %s shader at %08llX (caller %08X) has inputs sharing usage %d index %d: dumped to %s",
+                        pixel ? "pixel" : "vertex", (unsigned long long)bytecode, g_icall_from[k], s->parse->attributes[i].usage,
                         s->parse->attributes[i].index, path);
                 }
                 i = j = s->parse->attribute_count;
@@ -549,11 +556,11 @@ static int shader_type_ok(const d3d_shader *s, int pixel) { return s && s->pixel
 COM_METHOD(shd, QueryInterface, 3)
 {
     d3d_shader *s = (d3d_shader *)void_com_host(THIS_);
-    if (void_guid_equal(ARG(1), s->pixel ? IID_IDirect3DPixelShader9 : IID_IDirect3DVertexShader9) ||
-        void_guid_equal(ARG(1), IID_IUnknown)) {
-        void_com_addref(&s->com); MEM32(ARG(2)) = THIS_; return 0;
+    if (void_guid_equal(ARGP(1), s->pixel ? IID_IDirect3DPixelShader9 : IID_IDirect3DVertexShader9) ||
+        void_guid_equal(ARGP(1), IID_IUnknown)) {
+        void_com_addref(&s->com); GSTORE_PTR(ARGP(2), THIS_); return 0;
     }
-    MEM32(ARG(2)) = 0;
+    GSTORE_PTR(ARGP(2), 0);
     return E_NOINTERFACE_;
 }
 COM_METHOD(shd, AddRef, 1) { return void_com_addref((void_com_object *)void_com_host(THIS_)); }
@@ -562,23 +569,24 @@ COM_METHOD(shd, GetDevice, 2)
 {
     d3d_shader *s = (d3d_shader *)void_com_host(THIS_);
     void_com_addref(&s->dev->com);
-    MEM32(ARG(1)) = s->dev->com.guest;
+    GSTORE_PTR(ARGP(1), s->dev->com.guest);
     return D3D_OK;
 }
 COM_METHOD(shd, GetFunction, 3)
 {
     d3d_shader *s = (d3d_shader *)void_com_host(THIS_);
-    if (ARG(1)) memcpy(GPTR(ARG(1)), s->bytecode, s->size);
-    MEM32(ARG(2)) = s->size;
+    if (ARGP(1)) memcpy(GPTR(ARGP(1)), s->bytecode, s->size);
+    MEM32(ARGP(2)) = s->size;
     return D3D_OK;
 }
 static const void_fn shader_methods[] = { shd_QueryInterface, shd_AddRef, shd_Release, shd_GetDevice, shd_GetFunction };
 static void_com_class shader_class_vs = { "IDirect3DVertexShader9", 5, shader_methods, 0 };
 static void_com_class shader_class_ps = { "IDirect3DPixelShader9", 5, shader_methods, 0 };
 
-uint32_t d3d_wrap_shader(d3d_shader *s)
+gva_t d3d_wrap_shader(d3d_shader *s)
 {
-    uint32_t guest = void_com_wrap(&s->com, s->pixel ? &shader_class_ps : &shader_class_vs, 0);
+    gva_t guest = void_com_wrap(
+&s->com, s->pixel ? &shader_class_ps : &shader_class_vs, 0);
     s->com.destroy = shader_destroy;
     return guest;
 }

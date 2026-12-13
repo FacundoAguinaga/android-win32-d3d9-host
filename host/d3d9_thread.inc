@@ -113,7 +113,7 @@ typedef struct {
 } d3d_surface_rt;
 typedef struct {
     d3d_buffer b;
-    uint32_t rt_shadow;                   /* render: the guest copy its records read */
+    gva_t rt_shadow;                      /* render: the guest copy its records read */
     int rt_locks;                         /* render: locks open as recorded */
     uint64_t read_at;                     /* game: record position after the last that reads the copy */
 } d3d_buffer_rt;

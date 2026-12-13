@@ -1793,7 +1793,7 @@ static void run_clear(void *args)
 }
 
 /* The game's thread: rects are guest {x1, y1, x2, y2} quadruples, copied. */
-void d3d_gl_clear(d3d_device *d, uint32_t count, uint32_t rects, uint32_t flags, uint32_t color, float z, uint32_t stencil)
+void d3d_gl_clear(d3d_device *d, uint32_t count, gva_t rects, uint32_t flags, uint32_t color, float z, uint32_t stencil)
 {
     uint32_t n = rects ? count : 0;
     d3d_rt_sync_state(d);
@@ -1946,7 +1946,7 @@ int d3d_gl_read_rgba(d3d_surface *s, const uint32_t *r, float *out)
 /* A whole GPU surface into guest memory in its own format (LockRect,
  * GetRenderTargetData): the game's thread waits meanwhile, so the render
  * thread writes its memory. */
-static void gl_read_surface(d3d_surface *src, uint32_t dst_mem, uint32_t dst_pitch)
+static void gl_read_surface(d3d_surface *src, gva_t dst_mem, uint32_t dst_pitch)
 {
     uint32_t w = src->width, h = src->height, rect[4] = { 0, 0, w, h };
     float *px = (float *)malloc((size_t)w * h * 16);
@@ -1963,14 +1963,14 @@ static void gl_read_surface(d3d_surface *src, uint32_t dst_mem, uint32_t dst_pit
     free(px);
 }
 
-typedef struct { d3d_surface *src; uint32_t mem, pitch; } read_surface_args;
+typedef struct { d3d_surface *src; gva_t mem; uint32_t pitch; } read_surface_args;
 static void run_read_surface(void *args)
 {
     const read_surface_args *a = (const read_surface_args *)args;
     gl_read_surface(a->src, a->mem, a->pitch);
 }
 
-void d3d_gl_read_surface(d3d_surface *src, uint32_t dst_mem, uint32_t dst_pitch)
+void d3d_gl_read_surface(d3d_surface *src, gva_t dst_mem, uint32_t dst_pitch)
 {
     if (d3d_rt_executing()) { gl_read_surface(src, dst_mem, dst_pitch); return; }
     if (g_d3d_device) d3d_rt_sync_state(g_d3d_device);
