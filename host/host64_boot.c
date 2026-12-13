@@ -4,8 +4,8 @@
  * DLL entry points and then the executable's.
  *
  * The images come from the game's own installation: MODULE64_FILE gives each one's path below the game folder and the
- * size and CRC-32 of the file that was lifted. The loader checks the player's file against them and moves it to its
- * private base in memory. A folder of images already rebased (host64_boot_t.images) is still read when given, for
+ * size and CRC-32 of the file that was lifted. The loader reads the player's file (from the folder or the stored ZIP
+ * the game is played from), checks it against them and moves it to its private base in memory. A folder of images already rebased (host64_boot_t.images) is still read when given, for
  * development.
  *
  * Include it after the host64_*.c files and the Direct3D backend. The includer may define HOST64_LOG(...) first (the
@@ -155,10 +155,8 @@ static uint8_t *boot_image(const host64_boot_t *b, size_t i, size_t *size) {
     for (size_t k = 0; mod_files[k].file; k++)
         if (!strcmp(mod_files[k].file, mod_ids[i])) { guest = mod_files[k].path; want_size = mod_files[k].size; want_crc = mod_files[k].crc; }
     if (!guest) { HOST64_LOG("modules64.inc gives no MODULE64_FILE for %s\n", mods[i].file); return NULL; }
-    char full[600];
-    snprintf(full, sizeof full, "%s\\%s", b->game_guest, guest);
-    if (!void_files64_resolve(full, path, sizeof path)) { HOST64_LOG("%s is outside the game folder\n", guest); return NULL; }
-    uint8_t *buf = boot_read(path, size);
+    snprintf(path, sizeof path, "%s\\%s", b->game_guest, guest);
+    uint8_t *buf = void_files64_read(path, size);          /* the game folder, or the archive it is played from */
     char text[700];
     if (!buf) {
         snprintf(text, sizeof text, "The game folder has no %s", guest);

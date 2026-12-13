@@ -267,6 +267,9 @@ int void_audio64_is_enumerator(const uint8_t *clsid);   /* CLSID_MMDeviceEnumera
 void void_files64_set_event_async(uint64_t handle);   /* SetEvent from a host thread */
 /* A guest path as a host path (host64_files.c); 0 when it lies outside the mapped folders. */
 int void_files64_resolve(const char *guest, char *host, size_t cap);
+/* A whole file by its guest path, from the game's folder or the stored ZIP the game is played from; NULL if neither
+ * has it. The caller frees it. */
+uint8_t *void_files64_read(const char *guest, size_t *size);
 
 /* D3DX 9 (host64_d3dx.c). */
 void void_d3dx64_register(void);
