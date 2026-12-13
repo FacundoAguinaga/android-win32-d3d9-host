@@ -68,11 +68,11 @@ int main(int argc, char **argv) {
     /* HOST64_GAME: the install; HOST64_GUEST_CWD: the working directory the game expects, under C:\Games\Game. */
     const char *game = getenv("HOST64_GAME"), *data = getenv("HOST64_DATA"), *cwd = getenv("HOST64_GUEST_CWD");
     if (argc < 2 || !game) {
-        fprintf(stderr, "usage: HOST64_GAME=<install> host64_runner <folder of rebased images> [command line]\n");
+        fprintf(stderr, "usage: HOST64_GAME=<install> host64_runner <folder of rebased images, or - for the install's own> [command line]\n");
         return 1;
     }
     host64_boot_t b = {
-        .images = argv[1],
+        .images = strcmp(argv[1], "-") ? argv[1] : NULL,
         .command_line = argc > 2 ? argv[2] : "game.exe",
         .game_host = game,
         .data_host = data ? data : "h64_data",                                              /* a scratch profile */

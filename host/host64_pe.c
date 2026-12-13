@@ -1,5 +1,6 @@
-/* PE32+ (x86-64) loader of the 64-bit host. It maps an image that tools/pe_rebase.py already moved to its private
- * base (relocations applied, imports untouched) into the guest window at exactly that base, and writes an import
+/* PE32+ (x86-64) loader of the 64-bit host. It maps an image already moved to its private base (relocations
+ * applied, imports untouched: tools/pe_rebase.py, or void_pe64_rebase on the game's own file at start) into the
+ * guest window at exactly that base, and writes an import
  * sentinel into every IAT slot the lifter listed. The sentinel for import i is base + i * stride; the dispatcher
  * turns a call through it into the registered shim (host64_dispatch.c). The lifted code was generated for that
  * base, so a mismatch is an error, not something to fix up here. */
@@ -23,6 +24,61 @@ static long find_slot(const void_import64_t *imp, uint32_t n, uint64_t slot) {
         if (imp[m].slot < slot) lo = m + 1; else hi = m;
     }
     return lo < n && imp[lo].slot == slot ? (long)lo : -1;
+}
+
+/* The headers of a PE32+ image: offset of the optional header and its size, or 0. */
+static uint32_t pe64_optional(const uint8_t *file, size_t size, uint32_t *optsize) {
+    if (size < 0x40 || file[0] != 'M' || file[1] != 'Z') return 0;
+    uint32_t pe = r32(file + 0x3C);
+    if (!in_file(size, pe, 0x18 + 0xF0) || memcmp(file + pe, "PE\0\0", 4) || r16(file + pe + 4) != 0x8664) return 0;
+    *optsize = r16(file + pe + 0x14);
+    if (r16(file + pe + 0x18) != 0x20B || *optsize < 0x70 + 16 * 8 || !in_file(size, pe + 0x18, *optsize)) return 0;
+    return pe + 0x18;
+}
+
+/* File offset of `rva`, `len` bytes of which must be in one section's raw data; 0 if none. */
+static uint64_t pe64_file_offset(const uint8_t *file, size_t size, uint32_t sec_off, uint32_t nsec, uint32_t rva,
+                                 uint32_t len) {
+    for (uint32_t i = 0; i < nsec; i++) {
+        const uint8_t *s = file + sec_off + 40 * i;
+        uint32_t va = r32(s + 12), raw_size = r32(s + 16), raw = r32(s + 20);
+        if (rva >= va && (uint64_t)rva + len <= (uint64_t)va + raw_size && in_file(size, (uint64_t)raw + (rva - va), len))
+            return (uint64_t)raw + (rva - va);
+    }
+    return 0;
+}
+
+int void_pe64_rebase(uint8_t *file, size_t size, uint64_t new_base, const char **err) {
+    uint32_t optsize;
+    uint32_t opt = pe64_optional(file, size, &optsize);
+    if (!opt) ERR("not a PE32+ x86-64 image");
+    uint32_t pe = opt - 0x18, nsec = r16(file + pe + 6), sec_off = opt + optsize;
+    if (!in_file(size, sec_off, 40ull * nsec)) ERR("section table outside the file");
+    uint64_t old_base = r64(file + opt + 24), delta = new_base - old_base;
+    if (new_base & 0xFFFF) ERR("base not aligned to 64 KiB");
+    if (!delta) return 0;
+    if (r32(file + opt + 108) <= 5) ERR("no relocation directory");
+    uint32_t rva = r32(file + opt + 112 + 5 * 8), len = r32(file + opt + 112 + 5 * 8 + 4);
+    if (!rva || !len) ERR("the image cannot be moved: no relocations");
+    uint64_t dir = pe64_file_offset(file, size, sec_off, nsec, rva, len);
+    if (!dir) ERR("relocation directory outside the file");
+    for (uint32_t pos = 0; pos + 8 <= len;) {
+        uint32_t page = r32(file + dir + pos), block = r32(file + dir + pos + 4);
+        if (block < 8 || block > len - pos) ERR("bad relocation block");
+        for (uint32_t e = 8; e + 2 <= block; e += 2) {
+            uint16_t entry = r16(file + dir + pos + e);
+            unsigned type = entry >> 12;
+            if (type == 0) continue;                                  /* IMAGE_REL_BASED_ABSOLUTE: padding */
+            if (type != 10) ERR("relocation other than DIR64");
+            uint64_t at = pe64_file_offset(file, size, sec_off, nsec, page + (entry & 0xFFF), 8);
+            if (!at) ERR("relocation target outside the section data");
+            uint64_t v = r64(file + at) + delta;
+            memcpy(file + at, &v, 8);
+        }
+        pos += block;
+    }
+    memcpy(file + opt + 24, &new_base, 8);
+    return 0;
 }
 
 int void_pe64_map(const uint8_t *file, size_t size, uint64_t expected_base, const void_import64_t *imports,

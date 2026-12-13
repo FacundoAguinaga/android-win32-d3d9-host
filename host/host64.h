@@ -139,6 +139,9 @@ typedef struct void_pe64 {
     uint32_t imports_bound;
 } void_pe64_t;
 
+/* Move an x86-64 image file in memory to `new_base`, as Windows' loader does: every DIR64 relocation and the header's
+ * ImageBase change, nothing else (the result equals tools/pe_rebase.py's). Returns 0, or -1 with *err set. */
+int void_pe64_rebase(uint8_t *file, size_t size, uint64_t new_base, const char **err);
 /* Map `file` (an x86-64 image already rebased to `expected_base`) into the guest window. `imports` is the lifter's
  * table for this image, sorted by IAT slot; every slot gets sentinel hle_base + index * hle_stride, and the table
  * and the image's import directory must list the same slots. Returns 0, or -1 with *err set. */

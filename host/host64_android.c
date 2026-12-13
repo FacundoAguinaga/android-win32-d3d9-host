@@ -3,8 +3,9 @@
  * bridge (android-port-native-libs: dxvk/bridge64.cpp). One translation unit, like the desktop harness: the lifted
  * modules are compiled apart (-Drecomp_dispatch_table=<id>_dispatch_table and so on, see host64_boot.c).
  *
- * Where the files are: the game's data under PORT_PART_GAME (default PORT_GAME_STORAGE "/game"), the lifted modules'
- * rebased images under PORT_PART_IMAGES (default PORT_GAME_STORAGE "/images"), userdata from nativeStart. Input
+ * Where the files are: the game under PORT_PART_GAME (default PORT_GAME_STORAGE "/game"), whose own executable and DLLs
+ * the loader reads and moves to their private bases (host64_boot.c); for development, PORT_PART_IMAGES may name a
+ * folder of images already rebased instead; userdata from nativeStart. Input
  * reaches the guest through void_input64_key (nativeKey, Windows virtual-key codes) and void_input64_gamepad
  * (nativeGamepad, the state XInputGetState reports) and the pointer through void_input64_pointer (nativePointer, a
  * touch as the left mouse button, in fractions of the surface). */
@@ -349,7 +350,7 @@ JNIEXPORT jint JNICALL PORT_JNI(GameActivity, nativeStart)(JNIEnv *env, jclass t
         if (f) fclose(f);
     }
     int error = part_folder(game_dir, sizeof game_dir, "PORT_PART_GAME", PORT_GAME_STORAGE "/game");
-    if (!error) error = part_folder(images_dir, sizeof images_dir, "PORT_PART_IMAGES", PORT_GAME_STORAGE "/images");
+    if (!error && getenv("PORT_PART_IMAGES")) error = part_folder(images_dir, sizeof images_dir, "PORT_PART_IMAGES", "");
     if (error) return error;
     if (gles) {
         uint64_t lowest = UINT64_MAX;
