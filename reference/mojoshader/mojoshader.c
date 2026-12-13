@@ -8,6 +8,8 @@
  *  Altered locally for Heroes V: Shader Model 1.x texture inputs and samplers.
  *  Altered locally for Unreal Tournament 3 (2026-11-07): TEXKILL with a partial write mask or a
  *  constant register, and vFace declared with one component (vkd3d-shader output).
+ *  Altered locally (2026-12-13): Shader Model 2 TEXLD with a swizzled coordinate (vkd3d-shader output; the
+ *  Direct3D 9 runtime takes it, and the GLSL profile applies the swizzle like any source's).
  */
 
 // !!! FIXME: this file really needs to be split up.
@@ -1975,12 +1977,14 @@ static void state_TEXLD(Context *ctx)
             fail(ctx, "TEXLD has unknown control bits");
         } // else if
 
-        // Shader Model 3 added swizzle support to this opcode.
+        // Shader Model 3 added swizzle support to this opcode. Local: a swizzled coordinate (src0) is taken from
+        // Shader Model 2 too, as vkd3d-shader writes it and the Direct3D 9 runtime accepts it.
         if (!shader_version_atleast(ctx, 3, 0))
         {
-            if (!no_swizzle(src0->swizzle))
+            if (!shader_version_atleast(ctx, 2, 0) && !no_swizzle(src0->swizzle))
                 fail(ctx, "TEXLD src0 must not swizzle");
             else if (!no_swizzle(src1->swizzle))
+
                 fail(ctx, "TEXLD src1 must not swizzle");
         } // if
 
