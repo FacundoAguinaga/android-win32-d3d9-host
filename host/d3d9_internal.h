@@ -233,7 +233,7 @@ typedef struct d3d_query {
 /* Everything a state block can capture. */
 typedef struct d3d_state {
     uint32_t rs[256];
-    uint32_t ss[20][14];          /* samplers 0-15 and vertex samplers (D3DDMAPSAMPLER, 257-260) */
+    uint32_t ss[20][14];          /* samplers 0-15, then vertex samplers 257-260 (sampler_slot) */
     uint32_t tss[8][33];
     float transforms[512][16];    /* D3DTS_VIEW(2), PROJECTION(3), TEXTUREn(16-23), WORLDn(256+n) */
     float vs_f[256][4];
