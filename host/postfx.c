@@ -8,6 +8,11 @@
 #include "../reference/mojoshader/mojoshader.h"
 #include <time.h>
 
+extern int void_hlsl_compile(const char *source, size_t size, const char *entry, const char *profile, uint32_t flags,
+    const char *const *macro_names, const char *const *macro_values, unsigned macro_count,
+    const char *const *include_names, const unsigned char *const *include_data, const uint32_t *include_sizes,
+    unsigned include_count, void **code, size_t *code_size, char **messages);
+
 static struct {
     uint32_t device,scratch,texture[4],surface[4],shader[4];
     uint32_t width,height,input_w,input_h;
@@ -77,11 +82,16 @@ static int fxresources(uint32_t device,uint32_t w,uint32_t h,uint32_t iw,uint32_
     const size_t sizes[]={sizeof fsr_easu,sizeof fsr_rcas,sizeof postfx_aa};
     for(unsigned i=0;i<4;++i){
         uint32_t hr;
-        if(i==3){ /* SGSR1 ships as SM3 assembly text and is assembled on this first use. */
-            const MOJOSHADER_parseData *pd=MOJOSHADER_assemble("sgsr1",sgsr1_asm,strlen(sgsr1_asm),NULL,0,NULL,0,NULL,0,NULL,NULL,NULL,NULL,NULL);
-            if(!pd||pd->error_count){if(pd)MOJOSHADER_freeParseData(pd);return 0;}
-            uint32_t code=void_galloc((uint32_t)pd->output_len);memcpy(GPTR(code),pd->output,pd->output_len);
-            hr=FX(device,106,code,s);void_gfree(code);MOJOSHADER_freeParseData(pd);if(hr)return 0;
+        if(i==3){ /* SGSR1 ships as HLSL source and is compiled to bytecode on this first use, so it
+                       carries a VPOS input signature like the FSR1 passes (assembled bytecode would
+                       lose it, and the texcoord input would never reach the shader). */
+            void *compiled=NULL;size_t compiled_size=0;char *messages=NULL;
+            int ok=void_hlsl_compile(sgsr1_hlsl,strlen(sgsr1_hlsl),"main","ps_3_0",0,NULL,NULL,0,NULL,NULL,NULL,0,&compiled,&compiled_size,&messages);
+            if(ok){const MOJOSHADER_parseData *pd=MOJOSHADER_parse(MOJOSHADER_PROFILE_GLSL,"main",(const unsigned char *)compiled,(unsigned)compiled_size,NULL,0,NULL,0,NULL,NULL,NULL);
+                if(!pd||pd->error_count)ok=0;if(pd)MOJOSHADER_freeParseData(pd);}
+            if(!ok){if(messages){void_log("[postfx] SGSR1 compile failed: %s",messages);free(messages);}free(compiled);return 0;}
+            uint32_t code=void_galloc((uint32_t)compiled_size);memcpy(GPTR(code),compiled,compiled_size);free(compiled);
+            hr=FX(device,106,code,s);void_gfree(code);if(hr)return 0;
             postfx.shader[i]=MEM32(s);
             continue; /* SGSR1 reads texture[0]/[1] and writes the real target: no surface of its own. */
         }
@@ -112,12 +122,14 @@ static int fxpass(uint32_t source,uint32_t target,unsigned shader,uint32_t w,uin
     if(shader==1)constants[0]=.5f;
     if(shader==3){ /* SGSR1 constants: c0 input size and inverse, then the kernel parameters. */
         float sgsr[16]={(float)iw,(float)ih,1.f/iw,1.f/ih,-.5f,-.5f,8.f/255.f,2.f,
-            .55f,2.181818f,23.f/255.f,1.f,512.f,.5f-512.f*8.f/255.f,0,0};
+            .55f,2.181818f,23.f/255.f,1.f,512.f,.5f-512.f*8.f/255.f,0.0001f,0.001f};
         memcpy(constants,sgsr,sizeof sgsr);
+        constants[16]=(float)w;constants[17]=(float)h;constants[18]=1.f/w;constants[19]=1.f/h;
     }
     memcpy(GPTR(s+640),constants,sizeof constants);
-    int ok=!(FX(d,37,0,target)||FX(d,47,s+384)||FX(d,65,0,source)||FX(d,107,postfx.shader[shader])||
-        FX(d,109,0,s+640,5)||FX(d,83,5,2,s+512,24));
+    uint32_t filter=(shader==3)?2u:1u; /* SGSR1 center tap needs bilinear filtering; its 12 taps land on texel centers. */
+    int ok=!(FX(d,37,0,target)||FX(d,47,s+384)||FX(d,65,0,source)||FX(d,69,0,5,filter)||FX(d,69,0,6,filter)||
+        FX(d,107,postfx.shader[shader])||FX(d,109,0,s+640,5)||FX(d,83,5,2,s+512,24));
     {struct timespec t1;clock_gettime(CLOCK_MONOTONIC,&t1);
      postfx.pass_ns[shader]+=(long long)(t1.tv_sec-pass_t0.tv_sec)*1000000000LL+(t1.tv_nsec-pass_t0.tv_nsec);}
     return ok;
