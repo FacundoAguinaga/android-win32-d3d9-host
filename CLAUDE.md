@@ -24,7 +24,8 @@ python -m unittest tests.test_dinput_overflow tests.test_render_thread_cores
 - `tests/*_windows_oracle.py` run on real Windows and record what the API answers; fixtures assert those answers.
   Oracles are read-only or clean up exactly what they create.
 - Generated sources: `host/thunk_gates.inc` (`tools/make_thunk_gates.py`), `host/postfx_shaders.inc`
-  (`tools/build_postfx_shaders.py`); regenerate instead of editing.
+  (`tools/build_postfx_shaders.py`), `host/postfx_sgsr1.inc` (`tools/build_sgsr1_shader.py`);
+regenerate instead of editing.
 
 ## Rules specific to the host
 

@@ -34,8 +34,9 @@ int main(void)
     assert(!FX(device,57,7,0)&&!FX(device,57,27,0)&&!FX(device,57,15,0)&&!FX(device,57,22,1));
     assert(!FX(device,69,0,1,3)&&!FX(device,69,0,2,3)&&!FX(device,69,0,5,1)&&!FX(device,69,0,6,1));
     d3d_state saved=d->st;float *rgba=malloc(128*64*4*sizeof *rgba);uint32_t rect[]={0,0,128,64};
-    for(unsigned mode=0;mode<4;++mode){
-        setenv("VOID_FSR1",(mode&1)?"1":"0",1);setenv("VOID_ANTIALIAS",(mode&2)?"1":"0",1);void_postfx_present(device);
+    const unsigned modes[]={0,1,2,3,4,6}; /* bits: 1 FSR1, 2 FXAA, 4 SGSR1 */
+    for(unsigned mi=0;mi<6;++mi){unsigned mode=modes[mi];
+        setenv("VOID_FSR1",(mode&1)?"1":"0",1);setenv("VOID_ANTIALIAS",(mode&2)?"1":"0",1);setenv("VOID_SGSR1",(mode&4)?"1":"0",1);void_postfx_present(device);
         assert(!FX(device,83,5,2,scratch+128,24));assert(!memcmp(&d->st,&saved,sizeof saved));assert(d->rt[0]==d->backbuffer);
         assert(d3d_gl_read_rgba(d->backbuffer,rect,rgba));
         float top=rgba[(8*128+64)*4+1],bottom=rgba[(55*128+64)*4+1];
