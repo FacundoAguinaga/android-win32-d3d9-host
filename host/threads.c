@@ -182,14 +182,20 @@ static void tls_thread_callbacks(uint32_t reason)
 }
 
 /* ---------------------------------------------------------- machine lock */
-/* Time this thread spent waiting for the machine (frame statistics). */
-static __thread uint64_t t_lock_wait_ns;
-static __thread int t_machine_owned;
-uint64_t void_lock_wait_ns(void) { return t_lock_wait_ns; }
-/* Nanoseconds this thread has held the host lock (RECOMP_THREADED), for the per-shim report in core.c. */
-static __thread uint64_t t_lock_held_ns, t_lock_since_ns;
-uint64_t void_lock_held_ns(void) { return t_lock_held_ns; }
-int void_machine_is_owned(void) { return t_self && t_self->depth > 0 && t_machine_owned; }
+/* What the lock path keeps per thread, in one thread-local object: a gated shim takes and drops the lock hundreds
+ * of thousands of times a second, and each separate thread-local variable cost it a lookup of its own.
+ * wait_ns: time this thread spent waiting for the machine (frame statistics). held_ns: nanoseconds it has held the
+ * host lock (RECOMP_THREADED), for the per-shim report in core.c; since_ns is when it took it last. pin_calls and
+ * pinned_ns pace pin_guest_thread. owned: this thread holds the lock. */
+typedef struct {
+    uint64_t wait_ns, held_ns, since_ns, pinned_ns;
+    uint32_t pin_calls;
+    int owned;
+} lock_tls_t;
+static __thread lock_tls_t t_lock;
+uint64_t void_lock_wait_ns(void) { return t_lock.wait_ns; }
+uint64_t void_lock_held_ns(void) { return t_lock.held_ns; }
+int void_machine_is_owned(void) { return t_self && t_self->depth > 0 && t_lock.owned; }
 
 static uint64_t now_ns(void)
 {
@@ -198,7 +204,15 @@ static uint64_t now_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
-static void pin_guest_thread(void);
+/* Android may reset a thread's affinity when the app changes lifecycle state, so the lock path pins the thread again
+ * now and then: at its first call and every 1024th after it, and the slow path itself at most once a second. The
+ * count costs the lock path nothing; reading the clock at every acquire did. */
+static __attribute__((noinline, cold)) void pin_guest_thread_slow(lock_tls_t *lk);
+static inline void pin_guest_thread_tls(lock_tls_t *lk)
+{
+    if (__builtin_expect((lk->pin_calls++ & 1023u) == 0, 0)) pin_guest_thread_slow(lk);
+}
+static void pin_guest_thread(void) { pin_guest_thread_tls(&t_lock); }
 
 static volatile uint64_t machine_acquires;   /* progress, for the stall watchdog */
 #ifdef RECOMP_THREADED
@@ -212,7 +226,7 @@ static void hostlock_futex(int op, uint32_t value)
 {
     syscall(SYS_futex, &hostlock, op | FUTEX_PRIVATE_FLAG, value, NULL, NULL, 0);
 }
-static void machine_acquire(void)
+static inline void machine_acquire_tls(lock_tls_t *lk)
 {
     __atomic_add_fetch(&machine_acquires, 1, __ATOMIC_RELAXED);
     uint32_t c = 0;
@@ -232,18 +246,17 @@ static void machine_acquire(void)
                 c = __atomic_exchange_n(&hostlock, 2, __ATOMIC_ACQUIRE);
             }
         }
-        t_lock_wait_ns += now_ns() - start;
+        lk->wait_ns += now_ns() - start;
     }
-    t_machine_owned = 1;
-    t_lock_since_ns = now_ns();
-    /* Android may reset affinity when the app changes lifecycle state. */
-    pin_guest_thread();
+    lk->owned = 1;
+    lk->since_ns = now_ns();
+    pin_guest_thread_tls(lk);
 }
 
-static void machine_release(void)
+static inline void machine_release_tls(lock_tls_t *lk)
 {
-    t_machine_owned = 0;
-    t_lock_held_ns += now_ns() - t_lock_since_ns;
+    lk->owned = 0;
+    lk->held_ns += now_ns() - lk->since_ns;
     if (__atomic_exchange_n(&hostlock, 0, __ATOMIC_RELEASE) == 2) hostlock_futex(FUTEX_WAKE, 1);
 }
 
@@ -252,7 +265,7 @@ static int machine_contended(void)
     return __atomic_load_n(&hostlock, __ATOMIC_RELAXED) == 2;
 }
 #else
-static void machine_acquire(void)
+static inline void machine_acquire_tls(lock_tls_t *lk)
 {
     pthread_once(&mslot_once, mslot_init);
     __atomic_add_fetch(&machine_acquires, 1, __ATOMIC_RELAXED);
@@ -261,17 +274,16 @@ static void machine_acquire(void)
     if (ticket != ticket_serving) {
         uint64_t start = now_ns();
         while (ticket != ticket_serving) pthread_cond_wait(MCOND(ticket), &mlock);
-        t_lock_wait_ns += now_ns() - start;
+        lk->wait_ns += now_ns() - start;
     }
     pthread_mutex_unlock(&mlock);
-    t_machine_owned = 1;
-    /* Android may reset affinity when the app changes lifecycle state. */
-    pin_guest_thread();
+    lk->owned = 1;
+    pin_guest_thread_tls(lk);
 }
 
-static void machine_release(void)
+static inline void machine_release_tls(lock_tls_t *lk)
 {
-    t_machine_owned = 0;
+    lk->owned = 0;
     pthread_mutex_lock(&mlock);
     ++ticket_serving;
     pthread_cond_broadcast(MCOND(ticket_serving));
@@ -279,25 +291,29 @@ static void machine_release(void)
 }
 
 #endif
+static void machine_acquire(void) { machine_acquire_tls(&t_lock); }
+static void machine_release(void) { machine_release_tls(&t_lock); }
 
 /* RECOMP_THREADED: the machine lock guards only the host's own state. Lifted code runs without it; a call into
  * a host shim takes it (core.c's thunk gates) and a call from the host into guest code drops it for the call
  * (void_call_guest). Both are no-ops for a thread already in the matching state, so they nest. */
 int void_host_gate_enter(void)
 {
-    if (t_machine_owned) return 0;
-    machine_acquire();
+    lock_tls_t *lk = &t_lock;
+    if (lk->owned) return 0;
+    machine_acquire_tls(lk);
     return 1;
 }
 void void_host_gate_leave(int taken)
 {
-    if (taken) machine_release();
+    if (taken) machine_release_tls(&t_lock);
 }
-int void_host_gate_owned(void) { return t_machine_owned; }
+int void_host_gate_owned(void) { return t_lock.owned; }
 /* Before a jump into a lifted landing pad (eh.c): lifted code holds no lock. */
 void void_host_lock_drop(void)
 {
-    if (t_machine_owned) machine_release();
+    lock_tls_t *lk = &t_lock;
+    if (lk->owned) machine_release_tls(lk);
 }
 
 #ifndef RECOMP_THREADED
@@ -450,14 +466,15 @@ static void yield_hook(void)
      * the next owner mistake a preempted yielding thread for no contender. */
     uint64_t ticket = ticket_next++;
     uint64_t start = now_ns();
-    t_machine_owned = 0;
+    lock_tls_t *lk = &t_lock;
+    lk->owned = 0;
     ++ticket_serving;
     pthread_cond_broadcast(MCOND(ticket_serving));
     while (ticket != ticket_serving) pthread_cond_wait(MCOND(ticket), &mlock);
-    t_machine_owned = 1;
-    t_lock_wait_ns += now_ns() - start;
+    lk->owned = 1;
+    lk->wait_ns += now_ns() - start;
     pthread_mutex_unlock(&mlock);
-    pin_guest_thread();
+    pin_guest_thread_tls(lk);
     void_regs_load(&t->regs);
 }
 
@@ -474,10 +491,11 @@ uint32_t void_call_guest(uint32_t va, int nargs, const uint32_t *args, int stdca
     for (int i = nargs; i > 0; --i) PUSH32(g_esp, args[i - 1]);
     PUSH32(g_esp, RECOMP_RETADDR);
 #ifdef RECOMP_THREADED
-    int dropped = t_machine_owned;
-    if (dropped) machine_release();
+    lock_tls_t *lk = &t_lock;
+    int dropped = lk->owned;
+    if (dropped) machine_release_tls(lk);
     fn();
-    if (dropped) machine_acquire();
+    if (dropped) machine_acquire_tls(lk);
 #else
     fn();
 #endif
@@ -510,15 +528,19 @@ static pthread_mutex_t wait_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t wait_cond = PTHREAD_COND_INITIALIZER;
 /* A wait on one object sleeps on that object's bucket, not on wait_cond: the game signals events some 20,000
  * times a second, and a broadcast on one condition variable woke every waiting thread of the process each time.
- * Waits on several objects (or with an extra condition) still use wait_cond; signals wake it only while such a
- * wait is in progress. All of them go with wait_lock. */
-#define WAIT_BUCKETS 64u
+ * Waits on several objects (or with an extra condition) still use wait_cond; a signal wakes it only while such a
+ * wait sleeps on an object of the signalled object's bucket. Message posts and thread resumes, which no object
+ * stands for, wake wait_cond whatever sleeps on it. All of them go with wait_lock. */
+#define WAIT_BUCKETS 256u
 static pthread_cond_t wait_bucket[WAIT_BUCKETS];
 static pthread_once_t wait_bucket_once = PTHREAD_ONCE_INIT;
-static int wide_waiters;   /* under wait_lock */
 /* Sleepers per bucket, under wait_lock: bionic's broadcast is a futex system call even with nobody waiting, and
- * UE3 signals the rendering thread's event for every render command it queues. */
+ * UE3 signals the rendering thread's event for every render command it queues. bucket_waiters counts the
+ * single-object waits sleeping on the bucket's condition; bucket_wide_waiters counts, for each object of a wait on
+ * wait_cond, that wait once in the object's bucket, so a SetEvent no longer wakes every WaitForMultipleObjects of
+ * the process. */
 static int bucket_waiters[WAIT_BUCKETS];
+static int bucket_wide_waiters[WAIT_BUCKETS];
 static void wait_bucket_init(void) { for (unsigned i = 0; i < WAIT_BUCKETS; ++i) pthread_cond_init(&wait_bucket[i], NULL); }
 static unsigned object_bucket(void_object *o)
 {
@@ -530,8 +552,9 @@ static pthread_cond_t *object_cond(void_object *o) { return &wait_bucket[object_
 static void object_wake(void_object *o)
 {
     pthread_once(&wait_bucket_once, wait_bucket_init);
-    if (bucket_waiters[object_bucket(o)]) pthread_cond_broadcast(object_cond(o));
-    if (wide_waiters) pthread_cond_broadcast(&wait_cond);
+    unsigned bucket = object_bucket(o);
+    if (bucket_waiters[bucket]) pthread_cond_broadcast(&wait_bucket[bucket]);
+    if (bucket_wide_waiters[bucket]) pthread_cond_broadcast(&wait_cond);
 }
 static uint32_t handle_hint;
 
@@ -707,7 +730,6 @@ static uint32_t wait_core(int count, void_object **objects, int wait_all, uint32
     pthread_cond_t *cond = count == 1 && !extra ? object_cond(objects[0]) : &wait_cond;
     int *sleepers = cond == &wait_cond ? NULL : &bucket_waiters[object_bucket(objects[0])];
     pthread_mutex_lock(&wait_lock);
-    if (cond == &wait_cond) ++wide_waiters;
     uint32_t result = WAIT_TIMEOUT_;
     for (;;) {
         if (wait_all) {
@@ -729,17 +751,19 @@ static uint32_t wait_core(int count, void_object **objects, int wait_all, uint32
         }
         if (extra && extra(extra_arg)) { result = WAIT_OBJECT_0_ + (uint32_t)count; break; }
         if (!timeout) break;
+        /* Counted while asleep only: a waker holds wait_lock, so it sees every sleeper it must wake. */
         if (sleepers) ++*sleepers;
+        else for (int i = 0; i < count; ++i) ++bucket_wide_waiters[object_bucket(objects[i])];
         int rc = timeout == INFINITE_ ? pthread_cond_wait(cond, &wait_lock)
                                       : pthread_cond_timedwait(cond, &wait_lock, &deadline);
         if (sleepers) --*sleepers;
+        else for (int i = 0; i < count; ++i) --bucket_wide_waiters[object_bucket(objects[i])];
         if (rc == ETIMEDOUT) {
             result = WAIT_TIMEOUT_;
             /* One last check: a signal may have raced the timeout. */
             timeout = 0;
         }
     }
-    if (cond == &wait_cond) --wide_waiters;
     pthread_mutex_unlock(&wait_lock);
     if (blocking) void_blocking_end();
     return result;
@@ -1297,15 +1321,14 @@ static void big_cores_init(void)
         use_capacity ? "capacity" : "max frequency", best, worst);
 }
 
-static void pin_guest_thread(void)
+static __attribute__((noinline, cold)) void pin_guest_thread_slow(lock_tls_t *lk)
 {
     /* At most once a second per thread: machine_acquire runs at every shim call with RECOMP_THREADED (hundreds of
      * thousands a second, Direct3D's above all), and a sched_setaffinity each time cost the render thread over half
      * its time in the kernel. Android's lifecycle affinity resets are rare. */
-    static __thread uint64_t pinned_ns;
     uint64_t now = now_ns();
-    if (pinned_ns && now - pinned_ns < 1000000000ull) return;
-    pinned_ns = now;
+    if (lk->pinned_ns && now - lk->pinned_ns < 1000000000ull) return;
+    lk->pinned_ns = now;
     pthread_once(&big_cores_once, big_cores_init);
     if (big_cores_count) sched_setaffinity(0, sizeof big_cores, &big_cores);
 }

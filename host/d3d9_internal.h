@@ -198,7 +198,14 @@ typedef struct d3d_decl {
     int count;
     d3d_vertex_element elements[64];
     uint32_t fvf;
+    /* The element a draw input (usage, usage index) reads, plus one, 0 for none: a declaration never changes after
+     * creation, so d3d_decl_index resolves every input once and draws look it up instead of scanning the elements
+     * (find_element in d3d9_gl.c). Usages up to 13 (D3DDECLUSAGE_SAMPLE), usage indices below 16; a declaration
+     * built without it (indexed 0) is scanned. */
+    uint8_t lookup[14][16];
+    int indexed;
 } d3d_decl;
+void d3d_decl_index(d3d_decl *d);
 
 typedef struct d3d_shader {
     void_com_object com;
