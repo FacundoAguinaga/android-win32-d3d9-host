@@ -3,7 +3,36 @@
 static void_fn thunk_gate_fn[THUNK_GATES];
 static uint32_t thunk_gate_calls[THUNK_GATES];   /* calls per gate, for the hot-shim report */
 static uint64_t thunk_gate_hold_ns[THUNK_GATES], thunk_gate_wait_ns[THUNK_GATES];   /* host lock held / waited for */
-static inline void thunk_gate_call(uint32_t i) { __atomic_fetch_add(&thunk_gate_calls[i], 1u, __ATOMIC_RELAXED); uint64_t held = void_lock_held_ns(), waited = void_lock_wait_ns(); int t = void_host_gate_enter(); thunk_gate_fn[i](); void_host_gate_leave(t); if (t) { __atomic_fetch_add(&thunk_gate_hold_ns[i], void_lock_held_ns() - held, __ATOMIC_RELAXED); __atomic_fetch_add(&thunk_gate_wait_ns[i], void_lock_wait_ns() - waited, __ATOMIC_RELAXED); } }
+/* VOID_GATE_STATS=1 keeps the per-gate call and lock times the [gates] report reads. Off, a gate is
+ * just the host lock around the call: the six atomics of the counters cost the game's thread real
+ * time at hundreds of thousands of shims a second. Read once, like VOID_COUNT_THUNKS. */
+static int thunk_gate_stats = -1;
+static inline int thunk_gate_stats_on(void)
+{
+    if (thunk_gate_stats < 0) {
+        const char *env = getenv("VOID_GATE_STATS");
+        thunk_gate_stats = env && *env == '1';
+    }
+    return thunk_gate_stats;
+}
+static inline void thunk_gate_call(uint32_t i)
+{
+    if (__builtin_expect(thunk_gate_stats_on(), 0)) {
+        __atomic_fetch_add(&thunk_gate_calls[i], 1u, __ATOMIC_RELAXED);
+        uint64_t held = void_lock_held_ns(), waited = void_lock_wait_ns();
+        int t = void_host_gate_enter();
+        thunk_gate_fn[i]();
+        void_host_gate_leave(t);
+        if (t) {
+            __atomic_fetch_add(&thunk_gate_hold_ns[i], void_lock_held_ns() - held, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&thunk_gate_wait_ns[i], void_lock_wait_ns() - waited, __ATOMIC_RELAXED);
+        }
+        return;
+    }
+    int t = void_host_gate_enter();
+    thunk_gate_fn[i]();
+    void_host_gate_leave(t);
+}
 static void thunk_gate_0(void) { thunk_gate_call(0u); }
 static void thunk_gate_1(void) { thunk_gate_call(1u); }
 static void thunk_gate_2(void) { thunk_gate_call(2u); }

@@ -27,10 +27,18 @@ static GLenum unit_target[32];
 static int active_unit = -1;
 static uint64_t draw_calls;   /* for the per-frame statistics */
 static uint64_t vb_upload_calls, vb_upload_bytes, vb_upload_frame_bytes, vb_upload_peak_bytes, vb_sparse_calls, vb_sparse_saved;
-typedef struct { GLuint buffer; GLint size; GLenum type; GLboolean norm; GLsizei stride; uintptr_t offset; GLuint divisor; } attr_state;
-static attr_state attr_cache[16];
+/* Separate attribute format and binding (GL ES 3.1): an attribute's format and
+ * binding follow its program and declaration, its buffer follows its stream.
+ * Formats and bindings are sent once per program and declaration; each draw
+ * only binds the streams it reads. */
+static void *bind_program = (void *)-1;   /* never a live program: forces the first formats */
+static d3d_decl *bind_decl;
+static int bind_count, bind_usage[16], bind_index[16], bind_stream[16], bind_divisor[16];
+static int bind_uses_stream0;
+static GLuint bind_buffer[16];
+static uintptr_t bind_offset[16];
+static GLsizei bind_stride[16];
 static GLuint elem_buffer = FB_UNKNOWN;
-static int attr_cache_ready;
 static int raster_state_valid;
 static uint64_t frame_deadline_ns, frame_period_ns;       /* the game's thread: frame limiter */
 /* Render thread -> game: a window surface to present into; the limiter starts over. */
@@ -273,6 +281,9 @@ GLenum d3d_gl_error(void)
 
 /* ------------------------------------------------------------- targets */
 static GLuint fbo, read_fbo, draw_fbo;
+/* The driver's glBindFramebuffer runs its own formatting per call; the draw
+ * path rebinds the same FBO thousands of times a frame, so memoize it. */
+static GLuint bound_framebuffer = 0xFFFFFFFFu;
 
 static void attach(GLenum fb_target, GLenum attachment, d3d_surface *s)
 {
@@ -447,7 +458,7 @@ static void ui_scissor(d3d_device *d, int x, int y, int w, int h)
 void d3d_gl_bind_targets(d3d_device *dev)
 {
     if (!fbo) glGenFramebuffers(1, &fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    if (bound_framebuffer != fbo) { glBindFramebuffer(GL_FRAMEBUFFER, fbo); bound_framebuffer = fbo; }
     if (!dev->fbo_dirty) return;
     if (tracing(dev) && trace_rt != dev->rt[0]) {
         if (trace_rt) trace_dump(dev, trace_rt, "target done");
@@ -562,98 +573,121 @@ static GLenum stencil_op(uint32_t op)
 
 static float u2f(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
 
-typedef struct {
-    uint32_t rs[33], viewport[4], scissor[4];
-    float range[2];
-    uint32_t depth[3];
-} raster_state_key;
-static raster_state_key raster_state_held;
+/* Split memos: one changed field used to re-send every call (~28 in the worst
+ * case). Each group is compared and applied on its own; groups whose inputs
+ * did not change cost one memcmp. depth[] fans out to the groups that read
+ * the depth target, which is fine: the target changes per pass, not per draw. */
+typedef struct { uint32_t rs[3], ds[3]; } raster_depth_key;          /* rs[7,23,14] + depth[] */
+typedef struct { uint32_t rs[9]; } raster_blend_key;                 /* rs[27,19,20,171,206,207,208,209,193] */
+typedef struct { uint32_t rs[19], scissor[4], ds[2]; } raster_face_key;
+typedef struct { uint32_t viewport[4]; float range[2]; uint32_t rs[2], ds[2]; } raster_target_key;
+static raster_depth_key raster_depth_held;
+static raster_blend_key raster_blend_held;
+static raster_face_key raster_face_held;
+static raster_target_key raster_target_held;
 
 void d3d_gl_apply_state(d3d_device *d)
 {
     const uint32_t *rs = d->st.rs;
-    raster_state_key key = {
-        { rs[7], rs[23], rs[14], rs[27], rs[19], rs[20], rs[171], rs[206], rs[207], rs[208], rs[209], rs[193],
-          rs[22], rs[52], rs[56], rs[57], rs[58], rs[53], rs[54], rs[55], rs[185], rs[189], rs[186], rs[187],
-          rs[188], rs[59], rs[168], rs[190], rs[191], rs[192], rs[174], rs[195], rs[175] },
-        {0}, {0}, {0},
-        { d->ds != NULL, d->ds && d->ds->fmt && d->ds->fmt->stencil,
-          d->ds && d->ds->fmt && d->ds->fmt->bits == 16 }
-    };
-    ui_rect(d, d->st.viewport, key.viewport);
-    ui_rect(d, d->st.scissor, key.scissor);
-    memcpy(key.range, d->st.viewport_z, sizeof key.range);
-    if (raster_state_valid && !memcmp(&key, &raster_state_held, sizeof key)) return;
-    raster_state_held = key;
+    uint32_t ds_present = d->ds != NULL, ds_stencil = ds_present && d->ds->fmt && d->ds->fmt->stencil;
+    uint32_t ds_16 = ds_present && d->ds->fmt && d->ds->fmt->bits == 16;
+    int valid = raster_state_valid;
     raster_state_valid = 1;
-    /* Depth */
-    if (rs[7] && d->ds) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
-    glDepthFunc(compare(rs[23]));
-    glDepthMask(rs[14] ? GL_TRUE : GL_FALSE);
-    /* Blend */
-    if (rs[27]) {
-        glEnable(GL_BLEND);
-        uint32_t src = rs[19], dst = rs[20];
-        if (src == 12) { src = 5; dst = 6; } else if (src == 13) { src = 6; dst = 5; }
-        uint32_t asrc = src, adst = dst, aop = rs[171];
-        if (rs[206]) {
-            asrc = rs[207]; adst = rs[208]; aop = rs[209];
-            if (asrc == 12) { asrc = 5; adst = 6; } else if (asrc == 13) { asrc = 6; adst = 5; }
+    { /* Depth */
+        raster_depth_key key = { { rs[7], rs[23], rs[14] }, { ds_present, ds_stencil, ds_16 } };
+        if (!valid || memcmp(&key, &raster_depth_held, sizeof key)) {
+            raster_depth_held = key;
+            if (rs[7] && d->ds) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+            glDepthFunc(compare(rs[23]));
+            glDepthMask(rs[14] ? GL_TRUE : GL_FALSE);
         }
-        glBlendFuncSeparate(blend_factor(src, 0), blend_factor(dst, 0), blend_factor(asrc, 1), blend_factor(adst, 1));
-        glBlendEquationSeparate(blend_op(rs[171]), blend_op(aop));
-        uint32_t bf = rs[193];
-        glBlendColor(((bf >> 16) & 255) / 255.0f, ((bf >> 8) & 255) / 255.0f, (bf & 255) / 255.0f, (bf >> 24) / 255.0f);
-    } else {
-        glDisable(GL_BLEND);
     }
-    /* Cull: D3D clockwise is GL counter-clockwise in the flipped targets. */
-    glFrontFace(GL_CCW);
-    if (rs[22] == 1) glDisable(GL_CULL_FACE);
-    else { glEnable(GL_CULL_FACE); glCullFace(rs[22] == 2 ? GL_FRONT : GL_BACK); }
-    /* Stencil */
-    if (rs[52] && d->ds && d->ds->fmt && d->ds->fmt->stencil) {
-        glEnable(GL_STENCIL_TEST);
-        glStencilFuncSeparate(GL_FRONT, compare(rs[56]), (GLint)rs[57], rs[58]);
-        glStencilOpSeparate(GL_FRONT, stencil_op(rs[53]), stencil_op(rs[54]), stencil_op(rs[55]));
-        if (rs[185]) {
-            glStencilFuncSeparate(GL_BACK, compare(rs[189]), (GLint)rs[57], rs[58]);
-            glStencilOpSeparate(GL_BACK, stencil_op(rs[186]), stencil_op(rs[187]), stencil_op(rs[188]));
-        } else {
-            glStencilFuncSeparate(GL_BACK, compare(rs[56]), (GLint)rs[57], rs[58]);
-            glStencilOpSeparate(GL_BACK, stencil_op(rs[53]), stencil_op(rs[54]), stencil_op(rs[55]));
+    { /* Blend */
+        raster_blend_key key = { { rs[27], rs[19], rs[20], rs[171], rs[206], rs[207], rs[208], rs[209], rs[193] } };
+        if (!valid || memcmp(&key, &raster_blend_held, sizeof key)) {
+            raster_blend_held = key;
+            if (rs[27]) {
+                glEnable(GL_BLEND);
+                uint32_t src = rs[19], dst = rs[20];
+                if (src == 12) { src = 5; dst = 6; } else if (src == 13) { src = 6; dst = 5; }
+                uint32_t asrc = src, adst = dst, aop = rs[171];
+                if (rs[206]) {
+                    asrc = rs[207]; adst = rs[208]; aop = rs[209];
+                    if (asrc == 12) { asrc = 5; adst = 6; } else if (asrc == 13) { asrc = 6; adst = 5; }
+                }
+                glBlendFuncSeparate(blend_factor(src, 0), blend_factor(dst, 0), blend_factor(asrc, 1), blend_factor(adst, 1));
+                glBlendEquationSeparate(blend_op(rs[171]), blend_op(aop));
+                uint32_t bf = rs[193];
+                glBlendColor(((bf >> 16) & 255) / 255.0f, ((bf >> 8) & 255) / 255.0f, (bf & 255) / 255.0f, (bf >> 24) / 255.0f);
+            } else {
+                glDisable(GL_BLEND);
+            }
         }
-        glStencilMask(rs[59]);
-    } else {
-        glDisable(GL_STENCIL_TEST);
     }
-    /* Colour write masks */
-    static const int mask_state[4] = { 168, 190, 191, 192 };
-    for (int i = 0; i < 4; ++i) {
-        uint32_t m = rs[mask_state[i]];
-        glColorMaski((GLuint)i, (m & 1) != 0, (m & 2) != 0, (m & 4) != 0, (m & 8) != 0);
+    { /* Cull, stencil, colour write masks and scissor */
+        raster_face_key key;
+        key.rs[0] = rs[22]; key.rs[1] = rs[52]; key.rs[2] = rs[56]; key.rs[3] = rs[57]; key.rs[4] = rs[58];
+        key.rs[5] = rs[53]; key.rs[6] = rs[54]; key.rs[7] = rs[55]; key.rs[8] = rs[185]; key.rs[9] = rs[189];
+        key.rs[10] = rs[186]; key.rs[11] = rs[187]; key.rs[12] = rs[188]; key.rs[13] = rs[59]; key.rs[14] = rs[168];
+        key.rs[15] = rs[190]; key.rs[16] = rs[191]; key.rs[17] = rs[192]; key.rs[18] = rs[174];
+        ui_rect(d, d->st.scissor, key.scissor);
+        key.ds[0] = ds_present; key.ds[1] = ds_stencil;
+        if (!valid || memcmp(&key, &raster_face_held, sizeof key)) {
+            raster_face_held = key;
+            /* Cull: D3D clockwise is GL counter-clockwise in the flipped targets. */
+            glFrontFace(GL_CCW);
+            if (rs[22] == 1) glDisable(GL_CULL_FACE);
+            else { glEnable(GL_CULL_FACE); glCullFace(rs[22] == 2 ? GL_FRONT : GL_BACK); }
+            if (rs[52] && ds_stencil) {
+                glEnable(GL_STENCIL_TEST);
+                glStencilFuncSeparate(GL_FRONT, compare(rs[56]), (GLint)rs[57], rs[58]);
+                glStencilOpSeparate(GL_FRONT, stencil_op(rs[53]), stencil_op(rs[54]), stencil_op(rs[55]));
+                if (rs[185]) {
+                    glStencilFuncSeparate(GL_BACK, compare(rs[189]), (GLint)rs[57], rs[58]);
+                    glStencilOpSeparate(GL_BACK, stencil_op(rs[186]), stencil_op(rs[187]), stencil_op(rs[188]));
+                } else {
+                    glStencilFuncSeparate(GL_BACK, compare(rs[56]), (GLint)rs[57], rs[58]);
+                    glStencilOpSeparate(GL_BACK, stencil_op(rs[53]), stencil_op(rs[54]), stencil_op(rs[55]));
+                }
+                glStencilMask(rs[59]);
+            } else {
+                glDisable(GL_STENCIL_TEST);
+            }
+            static const int mask_state[4] = { 168, 190, 191, 192 };
+            for (int i = 0; i < 4; ++i) {
+                uint32_t m = rs[mask_state[i]];
+                glColorMaski((GLuint)i, (m & 1) != 0, (m & 2) != 0, (m & 4) != 0, (m & 8) != 0);
+            }
+            if (rs[174]) {
+                glEnable(GL_SCISSOR_TEST);
+                ui_scissor(d, (int)d->st.scissor[0], (int)d->st.scissor[1], (int)d->st.scissor[2], (int)d->st.scissor[3]);
+            } else {
+                glDisable(GL_SCISSOR_TEST);
+            }
+        }
     }
-    /* Scissor */
-    if (rs[174]) {
-        glEnable(GL_SCISSOR_TEST);
-        ui_scissor(d, (int)d->st.scissor[0], (int)d->st.scissor[1], (int)d->st.scissor[2], (int)d->st.scissor[3]);
-    } else {
-        glDisable(GL_SCISSOR_TEST);
+    { /* Viewport, depth range and depth bias */
+        raster_target_key key;
+        ui_rect(d, d->st.viewport, key.viewport);
+        memcpy(key.range, d->st.viewport_z, sizeof key.range);
+        key.rs[0] = rs[195]; key.rs[1] = rs[175];
+        key.ds[0] = ds_present; key.ds[1] = ds_16;
+        if (!valid || memcmp(&key, &raster_target_held, sizeof key)) {
+            raster_target_held = key;
+            float bias = u2f(rs[195]), slope = u2f(rs[175]);
+            if (bias != 0.0f || slope != 0.0f) {
+                glEnable(GL_POLYGON_OFFSET_FILL);
+                float scale = ds_16 ? 65535.0f : 16777215.0f;
+                glPolygonOffset(slope, bias * scale);
+            } else {
+                glDisable(GL_POLYGON_OFFSET_FILL);
+            }
+            uint32_t viewport[4];
+            ui_rect(d, d->st.viewport, viewport);
+            glViewport((GLint)viewport[0], (GLint)viewport[1], (GLsizei)viewport[2], (GLsizei)viewport[3]);
+            glDepthRangef(d->st.viewport_z[0], d->st.viewport_z[1]);
+        }
     }
-    /* Depth bias */
-    float bias = u2f(rs[195]), slope = u2f(rs[175]);
-    if (bias != 0.0f || slope != 0.0f) {
-        glEnable(GL_POLYGON_OFFSET_FILL);
-        float scale = (d->ds && d->ds->fmt && d->ds->fmt->bits == 16) ? 65535.0f : 16777215.0f;
-        glPolygonOffset(slope, bias * scale);
-    } else {
-        glDisable(GL_POLYGON_OFFSET_FILL);
-    }
-    /* Viewport */
-    uint32_t viewport[4];
-    ui_rect(d, d->st.viewport, viewport);
-    glViewport((GLint)viewport[0], (GLint)viewport[1], (GLsizei)viewport[2], (GLsizei)viewport[3]);
-    glDepthRangef(d->st.viewport_z[0], d->st.viewport_z[1]);
 }
 
 /* ------------------------------------------------------------- samplers */
@@ -672,11 +706,19 @@ static GLenum address(uint32_t a)
     }
 }
 
+static void sampler_key(const uint32_t *ss, int no_filter, uint32_t levels, uint32_t lod, uint32_t *key)
+{
+    key[0] = ss[1]; key[1] = ss[2]; key[2] = ss[3]; key[3] = ss[4];
+    key[4] = no_filter ? 1 : ss[5]; key[5] = no_filter ? 1 : ss[6];
+    key[6] = no_filter ? (ss[7] ? 1u : 0u) : ss[7];
+    key[7] = ss[10]; key[8] = ss[9] > lod ? ss[9] : lod;
+    (void)levels;
+}
+
 static GLuint sampler_for(const uint32_t *ss, int no_filter, uint32_t levels, uint32_t lod)
 {
-    uint32_t key[9] = { ss[1], ss[2], ss[3], ss[4], no_filter ? 1 : ss[5], no_filter ? 1 : ss[6],
-        no_filter ? (ss[7] ? 1u : 0u) : ss[7], ss[10], ss[9] > lod ? ss[9] : lod };
-    (void)levels;
+    uint32_t key[9];
+    sampler_key(ss, no_filter, levels, lod, key);
     for (int i = 0; i < sampler_count; ++i) if (!memcmp(sampler_cache[i].key, key, sizeof key)) return sampler_cache[i].sampler;
     GLuint s;
     glGenSamplers(1, &s);
@@ -710,6 +752,15 @@ static GLuint sampler_for(const uint32_t *ss, int no_filter, uint32_t levels, ui
  * call, changed or not. Texture uploads bind on a unit of their own
  * (d3d_gl_upload_unit); deleted textures and buffers are forgotten. */
 
+/* The sampler a slot's effective state last resolved to: sampler states change
+ * far less often than draws bind them, so a direct per-slot hit avoids the
+ * linear search of the shared cache below on almost every draw. The key is
+ * the exact one sampler_for hashes (effective sampler state, filter class,
+ * level count and LOD), so a hit is the same sampler a search would return.
+ * Cleared with the shared cache in gl_device_destroy. */
+typedef struct { uint32_t key[9]; GLuint sampler; int valid; } slot_sampler_entry;
+static slot_sampler_entry slot_sampler[20];
+
 static void activate_unit(GLuint unit)
 {
     if ((int)unit == active_unit) return;
@@ -721,7 +772,7 @@ void d3d_gl_upload_unit(void) { activate_unit(upload_unit); }
 
 void d3d_gl_forget_buffer(GLuint buffer)
 {
-    for (int i = 0; i < 16; ++i) if (attr_cache[i].buffer == buffer) attr_cache[i].buffer = FB_UNKNOWN;
+    for (int i = 0; i < 16; ++i) if (bind_buffer[i] == buffer) bind_buffer[i] = FB_UNKNOWN;
     if (elem_buffer == buffer) elem_buffer = FB_UNKNOWN;
 }
 
@@ -745,17 +796,31 @@ static void bind_texture(d3d_device *d, int slot, GLuint unit)
         unit_target[unit] = t->target;
     }
     int no_filter = t->fmt->depth || (t->fmt->is_float && t->fmt->gl_bits / (t->fmt->format == GL_RED ? 1 : t->fmt->format == GL_RG ? 2 : 4) >= 32);
+    /* No mip chain: D3D samples level 0 whatever MIPFILTER says. */
+    const uint32_t *ss = d->st.ss[slot];
+    uint32_t flat[14];
     if (t->levels < 2) {
-        /* No mip chain: D3D samples level 0 whatever MIPFILTER says. */
-        uint32_t ss[14];
-        memcpy(ss, d->st.ss[slot], sizeof ss);
-        ss[7] = 0;
-        GLuint sampler = sampler_for(ss, no_filter, t->levels, TEX_RT(t)->rt_lod);
-        if (unit_sampler[unit] != sampler) { glBindSampler(unit, sampler); unit_sampler[unit] = sampler; }
-    } else {
-        GLuint sampler = sampler_for(d->st.ss[slot], no_filter, t->levels, TEX_RT(t)->rt_lod);
-        if (unit_sampler[unit] != sampler) { glBindSampler(unit, sampler); unit_sampler[unit] = sampler; }
+        memcpy(flat, ss, sizeof flat);
+        flat[7] = 0;
+        ss = flat;
     }
+    /* The shared cache's key for this exact state: a per-slot hit skips its
+     * linear search. */
+    uint32_t lod = TEX_RT(t)->rt_lod;
+    uint32_t key[9];
+    sampler_key(ss, no_filter, t->levels, lod, key);
+    GLuint sampler;
+    if (slot >= 0 && slot < 20 && slot_sampler[slot].valid && !memcmp(slot_sampler[slot].key, key, sizeof key))
+        sampler = slot_sampler[slot].sampler;
+    else {
+        sampler = sampler_for(ss, no_filter, t->levels, lod);
+        if (slot >= 0 && slot < 20) {
+            memcpy(slot_sampler[slot].key, key, sizeof key);
+            slot_sampler[slot].sampler = sampler;
+            slot_sampler[slot].valid = 1;
+        }
+    }
+    if (unit_sampler[unit] != sampler) { glBindSampler(unit, sampler); unit_sampler[unit] = sampler; }
 }
 
 /* Dedicated CPU-only capture; the general render trace performs readbacks. */
@@ -840,6 +905,13 @@ static const d3d_vertex_element *find_element(d3d_device *d, int usage, int inde
 {
     d3d_decl *decl = (d3d_decl *)d->st.decl;
     if (!decl) return NULL;
+    /* The declaration's index (d3d_decl_create): same result as the scan
+     * below, without it. Out-of-table inputs keep the old path. */
+    if (usage >= 0 && usage <= 13 && index >= 0 && index < 16) {
+        int slot = decl->element_lookup[usage][index];
+        if (slot >= 0) return slot < decl->count ? &decl->elements[slot] : NULL;
+        return NULL;
+    }
     for (int i = 0; i < decl->count; ++i)
         if (decl->elements[i].usage == usage && decl->elements[i].usage_index == index &&
             decl->elements[i].type < 17 && decl->elements[i].stream < 16)
@@ -937,6 +1009,7 @@ static int draw_rebase(uint32_t base, uint32_t first, int indexed, int32_t *out_
 int d3d_shader_bind2(d3d_device *dev, d3d_shader *vs, d3d_shader *ps, int (*bgra)(d3d_device *, int, int),
     int *attr_count, const int **attr_usage, const int **attr_index, uint32_t *ps_samplers, uint32_t *vs_samplers,
     const int **ps_types, const int **vs_types);
+void *d3d_shader_current(void);
 void d3d_shader_upload(d3d_device *dev, float half_x, float half_y, int alpha_func, float alpha_ref, uint32_t srgb);
 
 /* The sRGB conversions the draw's D3D9 states ask for (d3d9_shader.c applies them): bit n
@@ -1355,11 +1428,10 @@ static int gl_draw(d3d_device *d, uint32_t primitive, uint32_t start_vertex, uin
     }
     uint32_t instances = (d->st.stream_freq[0] & 0x40000000u) ? (d->st.stream_freq[0] & 0x3FFFFFFFu) : 0;
     uint32_t first_vertex = 0, last_vertex = 0;
-    const d3d_vertex_element *elements[16];
     uint32_t stream_end[16] = {0}, stream_lo[16] = {0}, stream_bytes[16] = {0};
     int buffer_streams = 0, local_streams = 0;
     for (int i = 0; i < attr_count; ++i) {
-        const d3d_vertex_element *e = elements[i] = find_element(d, attr_usage[i], attr_index[i]);
+        const d3d_vertex_element *e = find_element(d, attr_usage[i], attr_index[i]);
         if (!e || (up_vertices && e->stream == 0)) continue;
         d3d_buffer *b = (d3d_buffer *)d->st.streams[e->stream];
         if (!b) continue;
@@ -1405,56 +1477,86 @@ static int gl_draw(d3d_device *d, uint32_t primitive, uint32_t start_vertex, uin
         }
     }
     uint32_t want = 0;
-    if (!attr_cache_ready) {
-        for (int i = 0; i < 16; ++i) attr_cache[i].buffer = FB_UNKNOWN;
-        attr_cache_ready = 1;
+    /* Attribute formats and bindings follow the program and declaration: resend
+     * them only when either changes (the fixed-function layout is rebuilt per
+     * draw, so it compares by value). The attribute to stream mapping is
+     * immutable for the pair and reused for the per-draw binds below. */
+    if (attr_count > 16) attr_count = 16;
+    void *cur_program = d3d_shader_current();
+    d3d_decl *decl = (d3d_decl *)d->st.decl;
+    if (cur_program != bind_program || decl != bind_decl || bind_count != attr_count ||
+        (cur_program == NULL && (memcmp(attr_usage, bind_usage, (size_t)attr_count * sizeof(int)) ||
+                                 memcmp(attr_index, bind_index, (size_t)attr_count * sizeof(int))))) {
+        bind_program = cur_program;
+        bind_decl = decl;
+        bind_count = attr_count;
+        bind_uses_stream0 = 0;
+        if (cur_program == NULL) {
+            memcpy(bind_usage, attr_usage, (size_t)attr_count * sizeof(int));
+            memcpy(bind_index, attr_index, (size_t)attr_count * sizeof(int));
+        }
+        for (int i = 0; i < attr_count; ++i) {
+            const d3d_vertex_element *e = find_element(d, attr_usage[i], attr_index[i]);
+            if (!e) { bind_stream[i] = -1; continue; }
+            const attr_format *f = &attr_formats[e->type];
+            glVertexAttribFormat((GLuint)i, f->size, f->type, f->norm, e->offset);
+            glVertexAttribBinding((GLuint)i, (GLuint)e->stream);
+            bind_stream[i] = e->stream;
+            if (e->stream == 0) bind_uses_stream0 = 1;
+        }
     }
-    GLuint array_buffer = FB_UNKNOWN;
+    /* Buffers follow the streams: rebind a stream only when its buffer, base
+     * or stride changed. Flushing uploads the stream's whole fetched range. */
+    uint32_t bound = 0;
+    for (unsigned s = 0; s < 16; ++s) {
+        int wanted = stream_end[s] != 0 || (up_vertices && s == 0 && bind_uses_stream0);
+        if (!wanted) continue;
+        GLuint buffer;
+        uintptr_t base;
+        GLsizei stride;
+        if (up_vertices && s == 0) {
+            buffer = up_buffer;
+            base = (uintptr_t)up_ring_at;
+            stride = (GLsizei)up_stride;
+        } else {
+            d3d_buffer *b = (d3d_buffer *)d->st.streams[s];
+            if (!b) continue;
+            int instanced = instances && (d->st.stream_freq[s] & 0x80000000u);
+            if (local_streams && (b->dirty_pages || (sparse_count && !instanced))) {
+                if (stream_ring[s] != UINT32_MAX) {
+                    buffer = ring_buffer;
+                    base = (uintptr_t)stream_ring[s];
+                } else {
+                    buffer = stream_vbos[s];
+                    base = 0;
+                }
+            } else {
+                buffer_flush_vertices(b, (uint64_t)d->st.stream_offset[s], d->st.stream_stride[s], stream_end[s],
+                    instanced ? 0 : first_vertex, instanced ? instances - 1u : last_vertex,
+                    instanced || vertex_bounds);
+                buffer = b->gl;
+                base = (uintptr_t)d->st.stream_offset[s];
+                if (local_streams && !instanced) base += (uintptr_t)first_vertex * d->st.stream_stride[s];
+            }
+            stride = (GLsizei)d->st.stream_stride[s];
+        }
+        bound |= 1u << s;
+        if (bind_buffer[s] != buffer || bind_offset[s] != base || bind_stride[s] != stride) {
+            glBindVertexBuffer(s, buffer, (GLintptr)base, stride);
+            bind_buffer[s] = buffer;
+            bind_offset[s] = base;
+            bind_stride[s] = stride;
+        }
+    }
     for (int i = 0; i < attr_count; ++i) {
-        const d3d_vertex_element *e = elements[i];
-        if (!e) {
+        int s = bind_stream[i];
+        if (s < 0 || !(bound & (1u << (unsigned)s))) {
             if (attr_usage[i] == 10) glVertexAttrib4f((GLuint)i, 1, 1, 1, 1);
             else glVertexAttrib4f((GLuint)i, 0, 0, 0, 1);
             continue;
         }
-        const attr_format *f = &attr_formats[e->type];
-        uintptr_t offset;
-        GLsizei stride;
-        GLuint buffer;
-        if (up_vertices && e->stream == 0) {
-            buffer = up_buffer;
-            offset = (uintptr_t)up_ring_at + e->offset;
-            stride = (GLsizei)up_stride;
-        } else {
-            d3d_buffer *b = (d3d_buffer *)d->st.streams[e->stream];
-            if (!b) { glVertexAttrib4f((GLuint)i, 0, 0, 0, 1); continue; }
-            int instanced = instances && (d->st.stream_freq[e->stream] & 0x80000000u);
-            if (local_streams && (b->dirty_pages || (sparse_count && !instanced))) {
-                if (stream_ring[e->stream] != UINT32_MAX) {
-                    buffer = ring_buffer; offset = (uintptr_t)stream_ring[e->stream] + e->offset;
-                } else {
-                    buffer = stream_vbos[e->stream]; offset = e->offset;
-                }
-            } else {
-                buffer_flush_vertices(b, (uint64_t)d->st.stream_offset[e->stream] + e->offset,
-                    d->st.stream_stride[e->stream], attr_bytes[e->type],
-                    instanced ? 0 : first_vertex, instanced ? instances - 1u : last_vertex,
-                    instanced || vertex_bounds);
-                buffer = b->gl;
-                offset = (uintptr_t)d->st.stream_offset[e->stream] + e->offset;
-                if (local_streams && !instanced) offset += (uintptr_t)first_vertex * d->st.stream_stride[e->stream];
-            }
-            stride = (GLsizei)d->st.stream_stride[e->stream];
-        }
-        attr_state *c = &attr_cache[i];
-        if (c->buffer != buffer || c->size != f->size || c->type != f->type || c->norm != f->norm || c->stride != stride ||
-            c->offset != offset) {
-            if (array_buffer != buffer) { glBindBuffer(GL_ARRAY_BUFFER, buffer); array_buffer = buffer; }
-            glVertexAttribPointer((GLuint)i, f->size, f->type, f->norm, stride, (const void *)offset);
-            c->buffer = buffer; c->size = f->size; c->type = f->type; c->norm = f->norm; c->stride = stride; c->offset = offset;
-        }
-        GLuint divisor = (instances && (d->st.stream_freq[e->stream] & 0x80000000u)) ? 1u : 0u;
-        if (c->divisor != divisor) { glVertexAttribDivisor((GLuint)i, divisor); c->divisor = divisor; }
+        GLuint divisor = (instances && (d->st.stream_freq[s] & 0x80000000u)) ? 1u : 0u;
+        if (bind_divisor[i] != (int)divisor) { glVertexAttribDivisor((GLuint)i, divisor); bind_divisor[i] = (int)divisor; }
         want |= 1u << i;
     }
     for (int i = 0; i < 16; ++i) {
@@ -1844,7 +1946,7 @@ static void gl_blit(d3d_surface *src, const uint32_t *sr, d3d_surface *dst, cons
     src = source; dst = target;
     if (slot >= 0) {
         d3d_gl_bind_targets(dev);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo); bound_framebuffer = 0xFFFFFFFFu;
         if (slot < 4) {
             GLenum bufs[4] = { GL_NONE, GL_NONE, GL_NONE, GL_NONE };
             bufs[slot] = GL_COLOR_ATTACHMENT0 + (GLenum)slot;
@@ -1852,10 +1954,10 @@ static void gl_blit(d3d_surface *src, const uint32_t *sr, d3d_surface *dst, cons
             fb_buf_count = -1;
         }
     } else {
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw_fbo); bound_framebuffer = 0xFFFFFFFFu;
         attach(GL_DRAW_FRAMEBUFFER, depth ? depth_attachment(dst) : GL_COLOR_ATTACHMENT0, dst);
     }
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo); bound_framebuffer = 0xFFFFFFFFu;
     attach(GL_READ_FRAMEBUFFER, attachment, src);
     glDisable(GL_SCISSOR_TEST);
     /* StretchRect ignores the write masks; some GL drivers apply them to
@@ -1877,7 +1979,7 @@ static void gl_blit(d3d_surface *src, const uint32_t *sr, d3d_surface *dst, cons
         void_log("[trace]   blit read fb %04X buffer %04X, draw fb %04X buffer %04X", rs, rb, ds, db);
         trace_dump(RDEV, dst, "blit result");
     }
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo); bound_framebuffer = fbo;
     if (RDEV) RDEV->fbo_dirty = 1;
 }
 
@@ -1887,7 +1989,7 @@ static int gl_read_rgba(d3d_surface *s, const uint32_t *r, float *out)
 {
     if (!s->fmt || s->fmt->depth || !s->fmt->internal) return 0;
     if (!read_fbo) { glGenFramebuffers(1, &read_fbo); glGenFramebuffers(1, &draw_fbo); }
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo); bound_framebuffer = 0xFFFFFFFFu;
     attach(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, s);
     glReadBuffer(GL_COLOR_ATTACHMENT0);
     GLsizei w = (GLsizei)(r[2] - r[0]), h = (GLsizei)(r[3] - r[1]);
@@ -1904,7 +2006,7 @@ static int gl_read_rgba(d3d_surface *s, const uint32_t *r, float *out)
         }
         ok = glGetError() == GL_NO_ERROR;
     }
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo); bound_framebuffer = fbo;
     if (RDEV) RDEV->fbo_dirty = 1;
     if (!ok) return 0;
     /* Standalone GPU surfaces are stored like render targets (d3d_surface_new). */
@@ -1989,7 +2091,7 @@ static void gl_fill(d3d_surface *dst, const uint32_t *r, uint32_t color)
         r = scaled; dst = target;
     }
     if (!read_fbo) { glGenFramebuffers(1, &read_fbo); glGenFramebuffers(1, &draw_fbo); }
-    glBindFramebuffer(GL_FRAMEBUFFER, draw_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, draw_fbo); bound_framebuffer = draw_fbo;
     attach(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, dst);
     glEnable(GL_SCISSOR_TEST);
     glScissor((GLint)r[0], (GLint)r[1], (GLsizei)(r[2] - r[0]), (GLsizei)(r[3] - r[1]));
@@ -1997,7 +2099,7 @@ static void gl_fill(d3d_surface *dst, const uint32_t *r, uint32_t color)
     glClearColor(((color >> 16) & 255) / 255.0f, ((color >> 8) & 255) / 255.0f, (color & 255) / 255.0f, (color >> 24) / 255.0f);
     glClear(GL_COLOR_BUFFER_BIT);
     glDisable(GL_SCISSOR_TEST);
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo); bound_framebuffer = fbo;
     if (RDEV) RDEV->fbo_dirty = 1;
 }
 
@@ -2017,10 +2119,10 @@ void d3d_gl_dump_frame(d3d_device *dev, const char *path)
     uint32_t w = bb->width, h = bb->height;
     uint8_t *px = (uint8_t *)malloc((size_t)w * h * 4);
     if (!read_fbo) { glGenFramebuffers(1, &read_fbo); glGenFramebuffers(1, &draw_fbo); }
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo); bound_framebuffer = 0xFFFFFFFFu;
     attach(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, bb);
     glReadPixels(0, 0, (GLsizei)w, (GLsizei)h, GL_RGBA, GL_UNSIGNED_BYTE, px);
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo); bound_framebuffer = fbo;
     dev->fbo_dirty = 1;
     FILE *f = fopen(path, "wb");
     if (f) {
@@ -2060,7 +2162,7 @@ static void gl_device_destroy(void)
     glUseProgram(0);
     d3d_shader_reset();
     d3d_ff_reset();
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0); bound_framebuffer = 0;
     if (fbo) glDeleteFramebuffers(1, &fbo);
     if (read_fbo) glDeleteFramebuffers(1, &read_fbo);
     if (draw_fbo) glDeleteFramebuffers(1, &draw_fbo);
@@ -2081,6 +2183,7 @@ static void gl_device_destroy(void)
     for (int i = 0; i < sampler_count; ++i) glDeleteSamplers(1, &sampler_cache[i].sampler);
     memset(sampler_cache, 0, sizeof sampler_cache);
     sampler_count = 0;
+    memset(slot_sampler, 0, sizeof slot_sampler);
     memset(unit_tex, 0, sizeof unit_tex);
     memset(unit_sampler, 0, sizeof unit_sampler);
     memset(unit_target, 0, sizeof unit_target);
@@ -2097,8 +2200,10 @@ static void gl_device_destroy(void)
     sparse_capacity = sparse_hash_capacity = sparse_data_capacity = 0;
     sparse_map = NULL; sparse_map_capacity = sparse_map_generation = 0;
     vao = up_vbo = up_ibo = 0;
-    memset(attr_cache, 0, sizeof attr_cache);
-    attr_cache_ready = 0;
+    bind_program = (void *)-1;
+    bind_decl = NULL;
+    memset(bind_buffer, 0, sizeof bind_buffer);
+    memset(bind_divisor, 0, sizeof bind_divisor);
     enabled_attribs = 0;
     elem_buffer = FB_UNKNOWN;
     trace_rt = NULL;
@@ -2246,9 +2351,9 @@ static void gl_present(d3d_device *dev)
         eglQuerySurface(egl_display, egl_surface, EGL_HEIGHT, &sh);
         d3d_surface *bb = ui_surface(dev, dev->backbuffer);
         if (!read_fbo) { glGenFramebuffers(1, &read_fbo); glGenFramebuffers(1, &draw_fbo); }
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo); bound_framebuffer = 0xFFFFFFFFu;
         attach(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, bb);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0); bound_framebuffer = 0xFFFFFFFFu;
         glDisable(GL_SCISSOR_TEST);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glClearColor(0, 0, 0, 1);
@@ -2265,7 +2370,7 @@ static void gl_present(d3d_device *dev)
         clock_gettime(CLOCK_MONOTONIC, &swap_end);
         swap_ns += (uint64_t)(swap_end.tv_sec - swap_start.tv_sec) * 1000000000ull + (uint64_t)swap_end.tv_nsec -
                    (uint64_t)swap_start.tv_nsec;
-        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo); bound_framebuffer = fbo;
         dev->fbo_dirty = 1;
     } else {
         glFlush();

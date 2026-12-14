@@ -365,6 +365,12 @@ static void *run_game(void *unused)
     return NULL;
 }
 
+JNIEXPORT jint JNICALL PORT_JNI(GameActivity, nativePrecision)(JNIEnv *env, jclass cls, jboolean medium)
+{
+    (void)env; (void)cls;
+    return setenv("VOID_PS_PRECISION", medium ? "1" : "0", 1) ? errno : 0;
+}
+
 JNIEXPORT jint JNICALL PORT_JNI(GameActivity, nativeConfigure)(JNIEnv *env, jclass type, jint fps, jint query_wait_us, jint precache_wait_us, jboolean benchmark)
 {
     (void)env; (void)type;
@@ -396,16 +402,22 @@ JNIEXPORT jint JNICALL PORT_JNI(GameActivity, nativeStart)(JNIEnv *env, jclass t
     const char *mode = (*env)->GetStringUTFChars(env, renderer, NULL);
     if (!mode) return ENOMEM;
     int turnip = !strcmp(mode, "dxvk-turnip");
-    int valid = !strcmp(mode, "gles") || !strcmp(mode, "dxvk") || turnip;
+    int mali = !strcmp(mode, "dxvk-mali");
+    int glesMode = !strcmp(mode, "gles");
+    int valid = !strcmp(mode, "gles") || !strcmp(mode, "dxvk") || turnip || mali;
     int mode_error = 0;
     if (valid && !game_started &&
-        (setenv("VOID_RENDERER", turnip ? "dxvk" : mode, 1) ||
-         setenv("VOID_VULKAN_DRIVER", turnip ? "turnip" : "system", 1) ||
+        (setenv("VOID_RENDERER", (turnip || mali) ? "dxvk" : mode, 1) ||
+         setenv("VOID_VULKAN_DRIVER", turnip ? "turnip" : mali ? "mali" : "system", 1) ||
          setenv("VOID_DXVK_TURNIP", turnip ? "1" : "0", 1))) mode_error = errno;
     (*env)->ReleaseStringUTFChars(env, renderer, mode);
     if (!valid) return EINVAL;
     if (mode_error) return mode_error;
     if (game_started) return 0;
+    if (mali) {
+        const char *qw = getenv("VOID_DXVK_QUERY_WAIT_US");
+        if (!qw || !strcmp(qw, "0")) setenv("VOID_DXVK_QUERY_WAIT_US", "50", 1);
+    }
     if (setenv("VOID_EXECUTION_MODE", execution_mode ? "exact" : "optimal", 1)) return errno;
     /* Keep the serialized guest on the strongest-core policy to avoid
      * migration/lower-capacity placement; native workers retain Android's mask. */
@@ -418,10 +430,15 @@ JNIEXPORT jint JNICALL PORT_JNI(GameActivity, nativeStart)(JNIEnv *env, jclass t
     snprintf(render_size, sizeof render_size, "%d", selected_fps);
     if (setenv("VOID_FPS_LIMIT", render_size, 1) || setenv("DXVK_FRAME_RATE", render_size, 1)) return errno;
     /* The game's own arguments (port_game.h). The resolution is the game's own (its ini); the Android surface
-     * scales the frame to the screen. */
-    char command_line[256];
+     * scales the frame to the screen. PORT_BENCHMARK_URL starts the benchmark
+     * map directly ("auto" names the built-in FE_Benchmark URL, anything else
+     * is a literal travel URL for tests); empty boots the frontend. */
+    const char *benchmark = getenv("PORT_BENCHMARK_URL");
+    const char *benchmark_url = benchmark && *benchmark ? (!strcmp(benchmark, "auto") ? PORT_BENCHMARK_URL : benchmark) : NULL;
+    char command_line[512];
     int command_size = snprintf(command_line, sizeof command_line,
-        "\"" PORT_GAME_EXE_PATH "\" " PORT_GAME_ARGS "%s%s",
+        "\"" PORT_GAME_EXE_PATH "\"%s%s " PORT_GAME_ARGS "%s%s",
+        benchmark_url ? " " : "", benchmark_url ? benchmark_url : "",
         skip_intro() ? " -nostartupmovies" : "", fixed_seed ? " -fixedseed" : "");
     if (command_size < 0 || command_size >= (int)sizeof command_line) return EOVERFLOW;
     if (setenv("VOID_COMMAND_LINE", command_line, 1)) return errno;
@@ -467,6 +484,15 @@ JNIEXPORT jint JNICALL PORT_JNI(GameActivity, nativeStart)(JNIEnv *env, jclass t
             if (setenv(line, eq + 1, 1) == 0) void_log("[env] %s=%s", line, eq + 1);
         }
         if (f) fclose(f);
+    }
+    /* env.txt is player diagnosis input; the chosen renderer's identity wins over it. */
+    if (valid) {
+        setenv("VOID_RENDERER", glesMode ? "gles" : "dxvk", 1);
+        setenv("VOID_VULKAN_DRIVER", turnip ? "turnip" : mali ? "mali" : "system", 1);
+        setenv("VOID_DXVK_TURNIP", turnip ? "1" : "0", 1);
+        if (!turnip) unsetenv("PORT_TURNIP_DRIVER");
+        unsetenv("PORT_PANVK_DRIVER");
+        unsetenv("DXVK_NO_PRESENT_WAIT");
     }
     if (turnip) {
         char debug_file[1100];

@@ -28,7 +28,20 @@ static uint64_t boot_ns;
 uint32_t void_tick_ms(void)
 {
     if (!boot_ns) boot_ns = void_monotonic_ns() - 3600000000000ull;  /* an hour of "uptime" */
-    return (uint32_t)((void_monotonic_ns() - boot_ns) / 1000000ull);
+    /* A real Windows timer ticks at 10-16 ms; refreshing this cache once per
+     * millisecond is far finer than that, and the game asks thousands of
+     * times per frame (GetTickCount and timeGetTime share this backend, from
+     * occlusion polling to UI timers). Without the cache every ask paid a
+     * clock_gettime. */
+    static uint64_t cached_ns;
+    static uint32_t cached_ms;
+    uint64_t now = void_monotonic_ns();
+    if (now - __atomic_load_n(&cached_ns, __ATOMIC_RELAXED) < 1000000ull)
+        return __atomic_load_n(&cached_ms, __ATOMIC_RELAXED);
+    uint32_t ms = (uint32_t)((now - boot_ns) / 1000000ull);
+    __atomic_store_n(&cached_ns, now, __ATOMIC_RELAXED);
+    __atomic_store_n(&cached_ms, ms, __ATOMIC_RELAXED);
+    return ms;
 }
 
 uint64_t void_now_100ns(void)

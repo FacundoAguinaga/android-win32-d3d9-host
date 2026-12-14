@@ -118,6 +118,17 @@ typedef struct d3d_native_format {
 const d3d_native_format *d3d_native_find(uint32_t fourcc);
 int d3d_native_supported(const d3d_native_format *n);
 uint32_t d3d_native_size(const d3d_native_format *n, uint32_t width, uint32_t height);
+/* Content-keyed sidecar of pre-transcoded native blocks (host/texture_cache.c):
+ * a pack the offline bake built from the game's own DXT, mmap'd read-only. */
+uint64_t void_texture_key(uint32_t fourcc, uint32_t w, uint32_t h, const uint8_t *data, uint32_t bytes);
+typedef struct {
+    const d3d_native_format *native;
+    const uint8_t *data;
+    uint32_t size, width, height;
+} texture_cache_hit;
+int void_texture_cache_find(uint64_t key, texture_cache_hit *hit);
+int void_texture_cache_find_any(uint64_t key, texture_cache_hit *hit);
+void void_texture_cache_warmup(void);
 /* Guest pitch of one row (or block row) of `width` texels. */
 uint32_t d3d_format_pitch(const d3d_format *f, uint32_t width);
 uint32_t d3d_format_rows(const d3d_format *f, uint32_t height);
@@ -167,6 +178,10 @@ struct d3d_texture {
     /* A converted texture: GPU-native blocks behind the original DXT format. */
     const d3d_native_format *native;
     int native_lock_logged;
+    uint8_t native_guest;         /* 1 when guest LockRect bytes are already native blocks */
+    uint8_t native_has_level;     /* 1 once a sidecar level has been uploaded to current storage */
+    uint8_t native_min_level;     /* smallest level index (largest mip) uploaded via sidecar */
+    uint8_t native_max_level;     /* largest level index (smallest mip) uploaded via sidecar */
     /* Sampler parameters currently applied to the GL texture object. */
     uint32_t applied_base_level;
 };
@@ -197,6 +212,10 @@ typedef struct d3d_decl {
     d3d_device *dev;
     int count;
     d3d_vertex_element elements[64];
+    /* (usage, usage_index) to element, -1 when absent: declarations never
+     * change after creation, so draws resolve attributes without scanning.
+     * D3DDECLUSAGE tops out at 13 (SAMPLE); usage 0 also matches POSITIONT. */
+    int8_t element_lookup[14][16];
     uint32_t fvf;
 } d3d_decl;
 

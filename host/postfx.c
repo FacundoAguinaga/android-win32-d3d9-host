@@ -147,7 +147,14 @@ int void_postfx_draw(uint32_t device,unsigned slot,const uint32_t *a,uint32_t *r
     uint32_t input=postfx.texture[0];
     if(aa){if(!fxpass(input,fsr?postfx.surface[1]:rt,2,iw,ih,iw,ih))goto restore;input=postfx.texture[1];}
     if(fsr){
-        if(!fxpass(input,postfx.surface[2],0,w,h,iw,ih)||!fxpass(postfx.texture[2],rt,1,w,h,w,h))goto restore;
+        /* At 1:1 there is nothing to upscale: EASU would only blur the frame
+         * before RCAS sharpens it. Keep the sharpen pass, skip the copy. */
+        uint32_t rcas_src=input;
+        if(iw!=w||ih!=h){
+            if(!fxpass(input,postfx.surface[2],0,w,h,iw,ih))goto restore;
+            rcas_src=postfx.texture[2];
+        }
+        if(!fxpass(rcas_src,rt,1,w,h,w,h))goto restore;
     }
     handled=1;
     postfx.frame_done=1;

@@ -628,8 +628,28 @@ uint32_t void_thunk(void_fn fn, const char *name)
         "SetEvent", "ResetEvent", "ReleaseMutex", "ReleaseSemaphore", "WaitForSingleObject", "WaitForSingleObjectEx",
         "D3DXMatrixInverse",   /* arithmetic on guest memory only (d3dx_math.c) */
     };
-    /* Direct3D (the DXVK bridge, d3d9_dxvk.c) has its own lock and takes the host lock only for host state. */
+    /* Direct3D (the DXVK bridge, d3d9_dxvk.c) has its own lock and takes the host lock only for host state.
+     * COM AddRef (#1) and Release (#2) on host COM objects are atomic/lock-free (void_com_release takes the
+     * host gate itself only on the final release).
+     * Pure D3D9 device state setters only touch the device's own state mirror and dirty bits (single-threaded
+     * by D3D9 contract) plus atomic COM refcounts; draws, locks, creates and present remain gated. */
     int gated = !(name && !strncmp(name, "DXVK::", 6));
+    if (gated && name && !strncmp(name, "IDirect", 7)) {
+        const char *hash = strchr(name, '#');
+        if (hash && (hash[1] == '1' || hash[1] == '2') && hash[2] == '\0') gated = 0;
+        else if (hash && !strncmp(name, "IDirect3DDevice9#", 17)) {
+            int slot = atoi(hash + 1);
+            switch (slot) {
+            case 47: case 57: case 65: case 67: case 69: case 75:
+            case 87: case 92: case 94: case 96: case 98: case 100:
+            case 102: case 104: case 107: case 109: case 111: case 113:
+                gated = 0;
+                break;
+            default:
+                break;
+            }
+        }
+    }
     for (size_t i = 0; gated && name && i < sizeof lock_free / sizeof lock_free[0]; ++i)
         if (!strcmp(name, lock_free[i])) gated = 0;
     if (gated) {
