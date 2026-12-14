@@ -1311,22 +1311,24 @@ gva_t d3d_decl_create(d3d_device *dev, gva_t elements, uint32_t fvf)
             off += sizes[fmt];
         }
     }
-    gva_t guest = void_com_wrap(&d->com, &decl_class, 0);
-    /* Index the elements the draws look up: same filters as find_element
-     * (d3d9_gl.c), first match wins. POSITIONT feeds POSITION only when no
-     * POSITION element takes the slot, whatever the order (two passes). */
-    memset(d->element_lookup, 0xFF, sizeof d->element_lookup);
-    for (int pass = 0; pass < 2; ++pass)
+    d3d_decl_index(d);
+    return void_com_wrap(&d->com, &decl_class, 0);
+}
+
+/* The answer find_element (d3d9_gl.c) gives for each input, worked out once: the first element with the usage and
+ * index that the GL draw can read (type below 17, stream below 16), else for a POSITION input the first such
+ * POSITIONT element, whatever their order in the declaration. */
+void d3d_decl_index(d3d_decl *d)
+{
+    memset(d->lookup, 0, sizeof d->lookup);
+    for (int positiont = 0; positiont < 2; ++positiont)
         for (int i = 0; i < d->count; ++i) {
             const d3d_vertex_element *e = &d->elements[i];
             if (e->type >= 17 || e->stream >= 16 || e->usage > 13 || e->usage_index >= 16) continue;
-            if (pass == 0) {
-                if (d->element_lookup[e->usage][e->usage_index] < 0)
-                    d->element_lookup[e->usage][e->usage_index] = (int8_t)i;
-            } else if (e->usage == 9 && d->element_lookup[0][e->usage_index] < 0)
-                d->element_lookup[0][e->usage_index] = (int8_t)i;
+            uint8_t *slot = &d->lookup[positiont ? 0 : e->usage][e->usage_index];
+            if ((!positiont || e->usage == 9) && !*slot) *slot = (uint8_t)(i + 1);
         }
-    return guest;
+    d->indexed = 1;
 }
 
 #define DECL ((d3d_decl *)void_com_host(THIS_))

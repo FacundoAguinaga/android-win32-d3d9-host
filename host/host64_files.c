@@ -4,8 +4,15 @@
  *
  * Paths: the guest sees the game at <guest root> (set by void_files64_set_roots); a path under it maps to the host
  * folder of the game, one under the guest profile maps to the host's data folder, anything else is refused as
- * not found. Matching ignores case and treats / and \ alike, as Windows does. */
+ * not found. Matching ignores case and treats / and \ alike, as Windows does.
+ *
+ * The game may be played straight from a ZIP whose files are stored without compression (the launcher's
+ * PORT_MOUNT_GAME, zipmount.c). The game's host folder is then the archive's sidecar: the few compressed files,
+ * unpacked by the launcher, and whatever the game writes. A path the folder lacks is looked up in the archive: a
+ * stored file is read in place, a directory exists while a file lies below it, and a file only the archive has is
+ * copied into the folder before it is written. */
 #include "host64.h"
+#include "zipmount.c"
 #include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
@@ -62,6 +69,7 @@ static char g_guest_home[260] = "c:/users/player";
 static char g_host_root[1024] = ".";
 static char g_host_data[1024] = ".";
 static char g_cwd[260] = "c:/games/game";           /* the guest's current directory, same form (case kept as set) */
+static zm_mount *g_zip;                              /* the game played from a stored ZIP (PORT_MOUNT_GAME), or NULL */
 
 static void norm_copy(char *out, size_t cap, const char *in, int lower) {
     size_t n = 0;
@@ -80,6 +88,21 @@ void void_files64_set_roots(const char *guest_root, const char *host_root, const
     norm_copy(g_guest_home, sizeof g_guest_home, guest_home, 1);
     snprintf(g_host_root, sizeof g_host_root, "%s", host_root);
     snprintf(g_host_data, sizeof g_host_data, "%s", host_data);
+    if (!g_zip) g_zip = zm_from_env("game");
+    if (g_zip) {                                     /* the sidecar folder may not exist yet */
+        char dir[1024];
+        snprintf(dir, sizeof dir, "%s", g_host_root);
+        for (char *p = dir + 1; ; p++) {
+            if (*p && *p != '/') continue;
+            char ch = *p; *p = 0;
+            host_mkdir(dir);
+            *p = ch;
+            if (!ch) break;
+        }
+        fprintf(stderr, "[file] game archive: %zu files, the rest in %s\n", zm_count(g_zip), g_host_root);
+    } else if (getenv("PORT_MOUNT_GAME") && *getenv("PORT_MOUNT_GAME")) {
+        fprintf(stderr, "[file] game archive index %s unreadable or not this archive's\n", getenv("PORT_MOUNT_GAME"));
+    }
 }
 
 /* Collapse "." and ".." components of a normalised absolute path ("c:/a/b/../c" -> "c:/a/c"); ".." stops at the drive. */
@@ -161,6 +184,102 @@ static int map_path(const char *guest, char *host, size_t cap) {
     fold_into(host, cap, rest);
     return 1;
 }
+/* ---- the game archive ---- */
+static int zip_any(const zm_entry *e, void *user) { (void)e; (void)user; return 1; }
+/* A host path below the game's folder as the archive names it, or NULL. */
+static const char *zip_relative(const char *host) {
+    size_t n = strlen(g_host_root);
+    if (!g_zip || strncmp(host, g_host_root, n) || (host[n] && host[n] != '/')) return NULL;
+    return host + n;
+}
+/* 1: a stored file of the archive (*entry), 2: one of its directories (the game folder itself included), 0: neither.
+ * Files the launcher unpacked into the folder (ZM_SIDECAR) are the folder's: absent if not there. */
+static int zip_lookup(const char *host, const zm_entry **entry) {
+    const char *rel = zip_relative(host);
+    if (!rel) return 0;
+    while (*rel == '/') rel++;
+    if (!*rel) return 2;
+    const zm_entry *e = zm_find(g_zip, rel);
+    if (e) {
+        if (e->flags & ZM_SIDECAR) return 0;
+        if (entry) *entry = e;
+        return 1;
+    }
+    return zm_list(g_zip, rel, zip_any, NULL) ? 2 : 0;
+}
+/* The folder's directories down to host_dir that only the archive has. */
+static void zip_materialize(const char *host_dir) {
+    char path[1500];
+    size_t n = strlen(g_host_root);
+    if (!zip_relative(host_dir) || snprintf(path, sizeof path, "%s", host_dir) >= (int)sizeof path) return;
+    for (size_t i = n + 1; ; i++) {
+        if (path[i] && path[i] != '/') continue;
+        char ch = path[i]; path[i] = 0;
+        host_mkdir(path);
+        path[i] = ch;
+        if (!ch) break;
+    }
+}
+static void zip_materialize_parent(const char *host) {
+    char dir[1500];
+    snprintf(dir, sizeof dir, "%s", host);
+    char *slash = strrchr(dir, '/');
+    if (!slash) return;
+    *slash = 0;
+    struct stat st;
+    if (stat(dir, &st) && zip_lookup(dir, NULL) == 2) zip_materialize(dir);
+}
+/* Up to n bytes of a stored entry from off, as many as there are. */
+static size_t zip_read(const zm_entry *e, int64_t off, uint8_t *dst, size_t n) {
+    size_t done = 0;
+    while (done < n) {
+        long long r = zm_pread(g_zip, e, dst + done, n - done, (uint64_t)off + done);
+        if (r <= 0) break;
+        done += (size_t)r;
+    }
+    return done;
+}
+/* A file only the archive has, about to be written: its bytes (unless it is truncated anyway) go to the folder
+ * first. 0, or -1 when it could not be copied. */
+static int zip_copy_up(const zm_entry *e, const char *host, int copy) {
+    zip_materialize_parent(host);
+    FILE *out = fopen(host, "wb");
+    if (!out) return -1;
+    uint8_t buf[65536];
+    int bad = 0;
+    for (uint64_t at = 0; copy && at < e->size && !bad;) {
+        size_t want = e->size - at < sizeof buf ? (size_t)(e->size - at) : sizeof buf;
+        size_t got = zip_read(e, (int64_t)at, buf, want);
+        if (got != want || fwrite(buf, 1, got, out) != got) bad = 1;
+        at += got;
+    }
+    if (fclose(out) || bad) { remove(host); return -1; }
+    return 0;
+}
+
+/* A whole file by its guest path: the folder's (any case), else a stored one of the game archive. NULL if neither. */
+uint8_t *void_files64_read(const char *guest, size_t *size) {
+    char host[1500];
+    *size = 0;
+    if (!map_path(guest, host, sizeof host)) return NULL;
+    uint8_t *data = NULL;
+    FILE *f = fopen(host, "rb");
+    if (f) {
+        int64_t n = fseek64(f, 0, SEEK_END) == 0 ? (int64_t)ftell64(f) : -1;
+        if (n >= 0 && fseek64(f, 0, SEEK_SET) == 0 && (data = (uint8_t *)malloc(n ? (size_t)n : 1)) &&
+            fread(data, 1, (size_t)n, f) == (size_t)n) *size = (size_t)n;
+        else { free(data); data = NULL; }
+        fclose(f);
+        return data;
+    }
+    const zm_entry *e = NULL;
+    if (zip_lookup(host, &e) != 1) return NULL;
+    if ((data = (uint8_t *)malloc(e->size ? (size_t)e->size : 1)) && zip_read(e, 0, data, (size_t)e->size) == e->size)
+        *size = (size_t)e->size;
+    else { free(data); data = NULL; }
+    return data;
+}
+
 /* A folder above both roots ("C:", "C:\\Users"): it exists on Windows, though nothing below the roots is mapped here. */
 static int above_roots(const char *guest) {
     char tmp[600], full[600], lower[600];
@@ -211,7 +330,8 @@ static int path_wide(uint64_t va, char *out, size_t cap) {  /* UTF-16 to UTF-8 (
 enum { OBJ_NONE, OBJ_FILE, OBJ_EVENT, OBJ_MUTEX, OBJ_FIND, OBJ_MAP, OBJ_THREAD, OBJ_SEM };
 typedef struct {
     int type;
-    FILE *f;                    /* file: the stream writes go through */
+    FILE *f;                    /* file: the stream writes go through (NULL for a file read from the game archive) */
+    const zm_entry *zip;        /* file: a stored file of the game archive, read in place */
     int64_t pos;                /* file: the position, kept here so a seek costs no system call */
     uint8_t *rbuf;              /* file: read buffer holding bytes [rbuf_off, rbuf_off + rbuf_len) */
     int64_t rbuf_off;
@@ -256,6 +376,7 @@ static int is_stdh(uint64_t h) { return h == 0x10 || h == 0x14 || h == 0x18; }
 #define RBUF_SIZE (128u << 10)
 static void file_sync(obj_t *o) { if (o->dirty) { fflush(o->f); o->dirty = 0; } }
 static int64_t file_size(obj_t *o) {
+    if (o->zip) return (int64_t)o->zip->size;
     file_sync(o);
 #ifdef _WIN32
     struct _stati64 st;
@@ -266,6 +387,7 @@ static int64_t file_size(obj_t *o) {
 #endif
 }
 static size_t file_pread(obj_t *o, int64_t off, uint8_t *dst, size_t n) {
+    if (o->zip) return zip_read(o->zip, off, dst, n);
     file_sync(o);
 #ifdef _WIN32
     if (fseek64(o->f, off, SEEK_SET)) return 0;
@@ -284,6 +406,14 @@ static size_t file_pread(obj_t *o, int64_t off, uint8_t *dst, size_t n) {
  * every other thread's shims for the length of the read. The handle stays valid: closing a handle another thread is
  * reading from is a bug on Windows too. */
 static size_t file_pread_unlocked(obj_t *o, int64_t off, uint8_t *dst, size_t n) {
+#ifndef _WIN32
+    if (o->zip) {
+        int depth = void_host64_unlock_all();
+        size_t done = zip_read(o->zip, off, dst, n);
+        void_host64_relock(depth);
+        return done;
+    }
+#endif
 #ifdef _WIN32
     return file_pread(o, off, dst, n);
 #else
@@ -322,6 +452,7 @@ static size_t file_read(obj_t *o, uint8_t *dst, size_t n) {
     return done;
 }
 static size_t file_write(obj_t *o, const void *src, size_t n) {
+    if (!o->f) return 0;                                   /* opened from the archive without write access */
     o->rbuf_len = 0;
     if (fseek64(o->f, o->pos, SEEK_SET)) return 0;
     size_t w = fwrite(src, 1, n, o->f);
@@ -415,6 +546,7 @@ static void f_GetFileSizeEx(CPU *c) {
 static void f_SetEndOfFile(CPU *c) {
     obj_t *o = obj_get(A0(c));
     if (!o || o->type != OBJ_FILE) { f_error(ERR_INVALID_HANDLE_); c->rax = 0; return; }
+    if (!o->f) { f_error(ERR_ACCESS_DENIED); c->rax = 0; return; }
     file_sync(o);
     o->rbuf_len = 0;
 #ifdef _WIN32
@@ -433,8 +565,11 @@ static void f_GetFileTime(CPU *c) {                          /* creation, access
 }
 static void f_SetFileTime(CPU *c) { c->rax = obj_get(A0(c)) != NULL; }
 
-static int exists(const char *host) { struct stat st; return stat(host, &st) == 0; }
-static int is_dir(const char *host) { struct stat st; return stat(host, &st) == 0 && (st.st_mode & S_IFDIR); }
+static int exists(const char *host) { struct stat st; return stat(host, &st) == 0 || zip_lookup(host, NULL) != 0; }
+static int is_dir(const char *host) {
+    struct stat st;
+    return stat(host, &st) == 0 ? (st.st_mode & S_IFDIR) != 0 : zip_lookup(host, NULL) == 2;
+}
 
 static uint64_t create_file_impl(const char *guest, uint32_t access, uint32_t disp);
 /* Debug switch: HOST64_NO_BINK=1 makes Bink movies "not found", so a game takes the path it has for a missing movie. */
@@ -489,6 +624,17 @@ static uint64_t create_file_impl(const char *guest, uint32_t access, uint32_t di
     int writes = (access & 0x40000000u) != 0;
     int there = exists(host);
     if (there && is_dir(host)) { f_error(ERR_ACCESS_DENIED); return INVALID_HANDLE; }
+    struct stat st;
+    const zm_entry *archived = NULL;
+    if (there && stat(host, &st) && zip_lookup(host, &archived) == 1) {      /* only the archive has it */
+        if (!writes && (disp == 3 || disp == 4)) {                           /* read in place */
+            uint64_t h = obj_new(OBJ_FILE, NULL);
+            if (h) { obj_get(h)->zip = archived; if (disp == 4) f_error(ERR_ALREADY_EXISTS); }
+            return h ? h : INVALID_HANDLE;
+        }
+        if (disp != 1 && zip_copy_up(archived, host, disp == 3 || disp == 4)) { f_error(ERR_ACCESS_DENIED); return INVALID_HANDLE; }
+    }
+    if (!there || disp == 2 || disp == 5) zip_materialize_parent(host);
     const char *mode;
     switch (disp) {
     case 1: if (there) { f_error(ERR_FILE_EXISTS); return INVALID_HANDLE; } mode = "w+b"; break;           /* CREATE_NEW */
@@ -570,6 +716,7 @@ static void f_CreateDirectory(CPU *c, int wide) {
     if (above_roots(g)) { f_error(ERR_ALREADY_EXISTS); c->rax = 0; return; }
     if (!map_path(g, host, sizeof host)) { f_error(3); c->rax = 0; return; }
     if (exists(host)) { f_error(ERR_ALREADY_EXISTS); c->rax = 0; return; }
+    zip_materialize_parent(host);
     if (host_mkdir(host)) { f_error(3); c->rax = 0; return; }
     c->rax = 1;
 }
@@ -598,6 +745,14 @@ static void f_CopyFileA(CPU *c) {
     char a[600], b[600], ha[1500], hb[1500];
     if (!path_ansi(A0(c), a, sizeof a) || !path_ansi(A1(c), b, sizeof b) || !map_path(a, ha, sizeof ha) || !map_path(b, hb, sizeof hb) || !exists(ha)) { f_error(ERR_FILE_NOT_FOUND); c->rax = 0; return; }
     if ((uint32_t)A2(c) && exists(hb)) { f_error(ERR_FILE_EXISTS); c->rax = 0; return; }   /* bFailIfExists */
+    const zm_entry *archived = NULL;
+    struct stat st;
+    if (stat(ha, &st) && zip_lookup(ha, &archived) == 1) {
+        c->rax = zip_copy_up(archived, hb, 1) == 0;
+        if (!c->rax) f_error(ERR_ACCESS_DENIED);
+        return;
+    }
+    zip_materialize_parent(hb);
     FILE *in = fopen(ha, "rb"), *out = in ? fopen(hb, "wb") : NULL;
     if (!in || !out) { if (in) fclose(in); f_error(ERR_ACCESS_DENIED); c->rax = 0; return; }
     char buf[8192]; size_t n;
@@ -671,8 +826,48 @@ static int wild(const char *pat, const char *name) {         /* * and ?, ignorin
     return !*name;
 }
 static char *dup_str(const char *x) { size_t n = strlen(x) + 1; char *r = (char *)malloc(n); if (r) memcpy(r, x, n); return r; }
+typedef struct { const char *pat; char ***v; int *n, *cap; size_t skip; } zip_children_t;
+static int has_name(char **v, int n, const char *name, size_t len) {
+    for (int i = 0; i < n; i++) {
+        if (strlen(v[i]) != len) continue;
+        size_t k = 0;
+        while (k < len && tolower((unsigned char)v[i][k]) == tolower((unsigned char)name[k])) k++;
+        if (k == len) return 1;
+    }
+    return 0;
+}
+/* Each entry below the folder gives the name of its first component there: a file or a directory of the folder. */
+static int zip_child(const zm_entry *e, void *user) {
+    zip_children_t *z = (zip_children_t *)user;
+    if ((e->flags & ZM_SIDECAR) || e->length <= z->skip) return 0;
+    const char *name = e->path + z->skip;
+    size_t len = 0, rest = e->length - z->skip;
+    while (len < rest && name[len] != '/') len++;
+    char buf[300];
+    if (!len || len >= sizeof buf) return 0;
+    memcpy(buf, name, len); buf[len] = 0;
+    if (!wild(z->pat, buf) || has_name(*z->v, *z->n, buf, len)) return 0;
+    if (*z->n == *z->cap) { *z->cap = *z->cap ? *z->cap * 2 : 64; *z->v = (char **)realloc(*z->v, (size_t)*z->cap * sizeof **z->v); }
+    (*z->v)[(*z->n)++] = dup_str(buf);
+    return 0;
+}
+/* The archive's names in a folder of the game, after the folder's own (which win). */
+static void zip_list(const char *host, const char *pat, char ***v, int *n, int *cap) {
+    const char *rel = zip_relative(host);
+    if (!rel) return;
+    while (*rel == '/') rel++;
+    zip_children_t z = { pat, v, n, cap, *rel ? strlen(rel) + 1 : 0 };
+    zm_list(g_zip, rel, zip_child, &z);
+}
 static int list_dir(const char *host, const char *pat, char ***out, int *count) {
     char **v = NULL; int n = 0, cap = 0;
+    struct stat dst;
+    if (zip_relative(host) && stat(host, &dst)) {         /* a directory only the archive has */
+        if (wild(pat, ".")) { cap = 64; v = (char **)malloc((size_t)cap * sizeof *v); v[n++] = dup_str("."); v[n++] = dup_str(".."); }
+        zip_list(host, pat, &v, &n, &cap);
+        *out = v; *count = n;
+        return 1;
+    }
 #ifdef _WIN32
     struct _finddata_t fd; char glob[1100];
     snprintf(glob, sizeof glob, "%s/*", host);
@@ -695,6 +890,7 @@ static int list_dir(const char *host, const char *pat, char ***out, int *count) 
     }
     closedir(d);
 #endif
+    zip_list(host, pat, &v, &n, &cap);
     *out = v; *count = n;
     return 1;
 }
@@ -710,6 +906,14 @@ static void fill_find(const obj_t *o, uint64_t dst, int wide) {
     else if (!stat(full, &st)) {
         if (st.st_mode & S_IFDIR) attr = 0x10; else size = (uint64_t)st.st_size;
         ft = ((uint64_t)st.st_mtime + 11644473600ull) * 10000000ull;
+    } else {
+        const zm_entry *e = NULL;
+        int z = zip_lookup(full, &e);
+        if (z == 2) attr = 0x10;
+        else if (z == 1) {
+            size = e->size;
+            if (e->time) ft = (e->time / 1000u + 11644473600ull) * 10000000ull + (e->time % 1000u) * 10000u;
+        }
     }
     uint32_t hi = (uint32_t)(size >> 32), lo = (uint32_t)size;
     memcpy(p, &attr, 4); memcpy(p + 4, &ft, 8); memcpy(p + 12, &ft, 8); memcpy(p + 20, &ft, 8);

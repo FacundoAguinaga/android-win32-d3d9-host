@@ -324,18 +324,7 @@ static void tx_fill_info(uint64_t out, const tx_info *t) {
 
 static uint8_t *tx_read_file(uint64_t name_va, size_t *size) {
     const char *name = (const char *)void_guest64_mapped(name_va, 1);
-    char host[1024];
-    if (!name || !void_files64_resolve(name, host, sizeof host)) return NULL;
-    FILE *f = fopen(host, "rb");
-    if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    uint8_t *d = n >= 0 ? (uint8_t *)malloc((size_t)n + 1) : NULL;
-    if (d && fread(d, 1, (size_t)n, f) != (size_t)n) { free(d); d = NULL; }
-    fclose(f);
-    *size = d ? (size_t)n : 0;
-    return d;
+    return name ? void_files64_read(name, size) : NULL;
 }
 
 /* The texture the file describes, made on the device and filled level by level. Format, size and mip count follow the

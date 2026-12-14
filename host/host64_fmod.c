@@ -41,7 +41,7 @@
 #define FM_TIMEUNIT_PCM 2u
 #define FM_TIMEUNIT_PCMBYTES 4u
 
-extern int void_files64_resolve(const char *guest, char *host, size_t cap);
+extern uint8_t *void_files64_read(const char *guest, size_t *size);
 
 static uint64_t fm_stack(CPU *c, int i) {
     const uint64_t *w = (const uint64_t *)void_guest64_mapped(c->rsp + 8 + 8ull * (uint64_t)i, 8);
@@ -270,16 +270,12 @@ SHIM(sys_createSound) {                                          /* name or data
         probe(s, d, exlen, d, exlen, exlen);
     } else {
         const char *guest = (const char *)fm_ptr(A0(c), 1);
-        char host[700];
-        FILE *f = guest && void_files64_resolve(guest, host, sizeof host) ? fopen(host, "rb") : NULL;
-        if (!f) { fm_free(s); RET(FM_ERR_FILE_NOTFOUND); return; }
-        uint8_t head[4096], tail[65536];
-        fseek(f, 0, SEEK_END); long total = ftell(f);
-        fseek(f, 0, SEEK_SET); size_t hn = fread(head, 1, sizeof head, f);
-        size_t tn = (size_t)(total > (long)sizeof tail ? (long)sizeof tail : total);
-        fseek(f, total - (long)tn, SEEK_SET); tn = fread(tail, 1, tn, f);
-        fclose(f);
-        probe(s, head, hn, tail, tn, (uint64_t)total);
+        size_t total = 0;
+        uint8_t *d = guest ? void_files64_read(guest, &total) : NULL;   /* the folder, or the game's stored ZIP */
+        if (!d) { fm_free(s); RET(FM_ERR_FILE_NOTFOUND); return; }
+        size_t hn = total < 4096 ? total : 4096, tn = total < 65536 ? total : 65536;
+        probe(s, d, hn, d + total - tn, tn, (uint64_t)total);
+        free(d);
     }
     if (mode & FM_MODE_LOOP_NORMAL) s->loopcount = -1;
     fm_put64(A3(c), s->va);

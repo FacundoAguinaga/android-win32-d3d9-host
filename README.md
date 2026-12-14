@@ -43,7 +43,10 @@ game layer's folder on the include path. The game provides:
 - **The definitions it declares** (start from `template/game.c`): extra system DLLs, DLL aliases, registry values,
   text lines to replace, and the hooks `port_game_frame`, `port_game_state` and `port_game_hidden_file`.
 - **Generated tables**: `modules.inc` (the lifted images: name, file, base), `pe_tables.inc` (the images linked into
-  the library), and `d3d_shipped_pairs` (shader pairs to prelink, may be empty).
+  the library), and `d3d_shipped_pairs` (shader pairs to prelink, may be empty). A 64-bit game gives
+  `modules64.inc` instead: a `MODULE64` line per lifted image and a `MODULE64_FILE` line with its path below the
+  game folder and the size and CRC-32 of the file that was lifted. The 64-bit loader reads each image from the
+  player's installation, checks it against those and moves it to its private base in memory.
 - **Native libraries** the host links against: DXVK with the port's bridge (`void_dxvk_*`), vkd3d-shader, OpenAL Soft.
 
 Wraps of the game's own functions (`--wrap=sub_XXXXXXXX`) and replacements of lifted bodies belong to the game layer,

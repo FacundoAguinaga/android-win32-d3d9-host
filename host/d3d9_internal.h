@@ -212,12 +212,15 @@ typedef struct d3d_decl {
     d3d_device *dev;
     int count;
     d3d_vertex_element elements[64];
-    /* (usage, usage_index) to element, -1 when absent: declarations never
-     * change after creation, so draws resolve attributes without scanning.
-     * D3DDECLUSAGE tops out at 13 (SAMPLE); usage 0 also matches POSITIONT. */
-    int8_t element_lookup[14][16];
     uint32_t fvf;
+    /* The element a draw input (usage, usage index) reads, plus one, 0 for none: a declaration never changes after
+     * creation, so d3d_decl_index resolves every input once and draws look it up instead of scanning the elements
+     * (find_element in d3d9_gl.c). Usages up to 13 (D3DDECLUSAGE_SAMPLE), usage indices below 16; a declaration
+     * built without it (indexed 0) is scanned. */
+    uint8_t lookup[14][16];
+    int indexed;
 } d3d_decl;
+void d3d_decl_index(d3d_decl *d);
 
 typedef struct d3d_shader {
     void_com_object com;
@@ -245,7 +248,7 @@ typedef struct d3d_query {
 /* Everything a state block can capture. */
 typedef struct d3d_state {
     uint32_t rs[256];
-    uint32_t ss[20][14];          /* samplers 0-15 and vertex samplers (D3DDMAPSAMPLER, 257-260) */
+    uint32_t ss[20][14];          /* samplers 0-15, then vertex samplers 257-260 (sampler_slot) */
     uint32_t tss[8][33];
     float transforms[512][16];    /* D3DTS_VIEW(2), PROJECTION(3), TEXTUREn(16-23), WORLDn(256+n) */
     float vs_f[256][4];

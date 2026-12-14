@@ -880,10 +880,15 @@ COM_METHOD(dev, GetClipPlane, 3)
  * bind of the bound vertex buffer reads neither the guest object nor the host
  * object (those two loads were 90% of void_com_host, an L3 line each).
  * bound_* follow the slots of d->st and are forgotten where another path changes one. */
+/* Samplers 0-15 are slots 0-15 and the vertex samplers (D3DVERTEXTEXTURESAMPLER0-3, 257-260) slots 16-19.
+ * D3DDMAPSAMPLER (256) has no slot: nothing here samples a displacement map, so its texture and states are
+ * accepted and dropped (SAMPLER_DMAP) instead of landing on vertex sampler 0. Anything else is -1. */
+#define SAMPLER_DMAP (-2)
 static int sampler_slot(uint32_t sampler)
 {
     if (sampler < 16) return (int)sampler;
-    if (sampler >= 256 && sampler <= 260) return 16 + (int)(sampler - 257 < 4 ? sampler - 257 : 0);
+    if (sampler >= 257 && sampler <= 260) return 16 + (int)(sampler - 257);
+    if (sampler == 256) return SAMPLER_DMAP;
     return -1;
 }
 
@@ -936,6 +941,7 @@ static inline uint32_t api_set_render_state(d3d_device *d, uint32_t state, uint3
 static inline uint32_t api_set_texture(d3d_device *d, uint32_t sampler, gva_t texture)
 {
     int slot = sampler_slot(sampler);
+    if (slot == SAMPLER_DMAP) return D3D_OK;
     if (slot < 0) return D3DERR_INVALIDCALL;
     if (d->recording) {
         d3d_ref_set(&d->recording->state.textures[slot], host_or_null(texture));

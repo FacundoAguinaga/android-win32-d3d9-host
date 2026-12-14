@@ -139,6 +139,9 @@ typedef struct void_pe64 {
     uint32_t imports_bound;
 } void_pe64_t;
 
+/* Move an x86-64 image file in memory to `new_base`, as Windows' loader does: every DIR64 relocation and the header's
+ * ImageBase change, nothing else (the result equals tools/pe_rebase.py's). Returns 0, or -1 with *err set. */
+int void_pe64_rebase(uint8_t *file, size_t size, uint64_t new_base, const char **err);
 /* Map `file` (an x86-64 image already rebased to `expected_base`) into the guest window. `imports` is the lifter's
  * table for this image, sorted by IAT slot; every slot gets sentinel hle_base + index * hle_stride, and the table
  * and the image's import directory must list the same slots. Returns 0, or -1 with *err set. */
@@ -264,6 +267,9 @@ int void_audio64_is_enumerator(const uint8_t *clsid);   /* CLSID_MMDeviceEnumera
 void void_files64_set_event_async(uint64_t handle);   /* SetEvent from a host thread */
 /* A guest path as a host path (host64_files.c); 0 when it lies outside the mapped folders. */
 int void_files64_resolve(const char *guest, char *host, size_t cap);
+/* A whole file by its guest path, from the game's folder or the stored ZIP the game is played from; NULL if neither
+ * has it. The caller frees it. */
+uint8_t *void_files64_read(const char *guest, size_t *size);
 
 /* D3DX 9 (host64_d3dx.c). */
 void void_d3dx64_register(void);

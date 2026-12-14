@@ -1,7 +1,12 @@
 /* Start-up of the 64-bit host, shared by the desktop harness (tests/host64_runner.c) and the Android entry
  * (host64_android.c): reserves the guest window, registers the host modules, maps every lifted module listed in the
- * game's generated/modules64.inc from a folder of images already rebased to their private bases, binds each module's
- * imports to the shims (or to another module's export), runs the DLL entry points and then the executable's.
+ * game's generated/modules64.inc, binds each module's imports to the shims (or to another module's export), runs the
+ * DLL entry points and then the executable's.
+ *
+ * The images come from the game's own installation: MODULE64_FILE gives each one's path below the game folder and the
+ * size and CRC-32 of the file that was lifted. The loader reads the player's file (from the folder or the stored ZIP
+ * the game is played from), checks it against them and moves it to its private base in memory. A folder of images already rebased (host64_boot_t.images) is still read when given, for
+ * development.
  *
  * Include it after the host64_*.c files and the Direct3D backend. The includer may define HOST64_LOG(...) first (the
  * default is stderr), and each lifted module must be built with -Drecomp_dispatch_table=<id>_dispatch_table,
@@ -17,6 +22,7 @@
 #define HOST64_LOG(...) (fprintf(stderr, __VA_ARGS__), fflush(stderr))
 #endif
 
+#define MODULE64_FILE(id, path, size, crc)
 #define MODULE64(id, file, base, hle, nimports, exe) \
     extern const void_entry64_t id##_dispatch_table[]; extern const uint32_t id##_dispatch_count; \
     extern const void_import64_t id##_imports[];
@@ -31,6 +37,25 @@ static const struct { const char *file; uint64_t base, hle; uint32_t nimports; i
 #undef MODULE64
 };
 #define NMODS (sizeof mods / sizeof *mods)
+#undef MODULE64_FILE
+
+/* Where each image is in the installation and what the lifted file was. */
+static const struct { const char *file, *path; uint32_t size, crc; } mod_files[] = {
+#define MODULE64(id, file, base, hle, nimports, exe)
+#define MODULE64_FILE(id, path, size, crc) { #id, path, size, crc },
+#include "modules64.inc"
+#undef MODULE64
+#undef MODULE64_FILE
+    { NULL, NULL, 0, 0 }
+};
+static const char *const mod_ids[] = {
+#define MODULE64(id, file, base, hle, nimports, exe) #id,
+#define MODULE64_FILE(id, path, size, crc)
+#include "modules64.inc"
+#undef MODULE64
+#undef MODULE64_FILE
+};
+
 
 static int boot_strcmp_ci(const char *x, const char *y) {
     for (; *x && *y; x++, y++) {
@@ -83,13 +108,70 @@ static void boot_on_exit_process(uint32_t code) {
 }
 
 typedef struct {
-    const char *images;                  /* folder of the rebased images */
+    const char *images;                  /* development: a folder of images already rebased; NULL or "" for the game's own */
     const char *command_line;
     const char *game_host, *data_host;   /* where the guest's game folder and user profile live on this machine */
     const char *game_guest, *data_guest; /* the same as the guest sees them */
     const char *cwd_guest;
     int trace;
 } host64_boot_t;
+
+static uint32_t boot_crc32(const uint8_t *p, size_t n) {
+    static uint32_t table[256];
+    if (!table[1]) for (uint32_t i = 0; i < 256; i++) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+        table[i] = c;
+    }
+    uint32_t c = 0xFFFFFFFFu;
+    while (n--) c = table[(c ^ *p++) & 0xFF] ^ (c >> 8);
+    return c ^ 0xFFFFFFFFu;
+}
+
+static uint8_t *boot_read(const char *path, size_t *size) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    uint8_t *buf = NULL;
+    long n = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+    if (n > 0 && fseek(f, 0, SEEK_SET) == 0 && (buf = (uint8_t *)malloc((size_t)n)) &&
+        fread(buf, 1, (size_t)n, f) != (size_t)n) { free(buf); buf = NULL; }
+    fclose(f);
+    *size = buf ? (size_t)n : 0;
+    return buf;
+}
+
+/* Module i's image at its private base, from the installation (checked and moved here) or the development folder of
+ * rebased images. NULL after logging why. */
+static uint8_t *boot_image(const host64_boot_t *b, size_t i, size_t *size) {
+    char path[1100];
+    if (b->images && *b->images) {
+        snprintf(path, sizeof path, "%s/%s", b->images, mods[i].file);
+        uint8_t *buf = boot_read(path, size);
+        if (!buf) HOST64_LOG("cannot read %s\n", path);
+        return buf;
+    }
+    const char *guest = NULL;
+    uint32_t want_size = 0, want_crc = 0;
+    for (size_t k = 0; mod_files[k].file; k++)
+        if (!strcmp(mod_files[k].file, mod_ids[i])) { guest = mod_files[k].path; want_size = mod_files[k].size; want_crc = mod_files[k].crc; }
+    if (!guest) { HOST64_LOG("modules64.inc gives no MODULE64_FILE for %s\n", mods[i].file); return NULL; }
+    snprintf(path, sizeof path, "%s\\%s", b->game_guest, guest);
+    uint8_t *buf = void_files64_read(path, size);          /* the game folder, or the archive it is played from */
+    char text[700];
+    if (!buf) {
+        snprintf(text, sizeof text, "The game folder has no %s", guest);
+    } else if (*size != want_size || boot_crc32(buf, *size) != want_crc) {
+        snprintf(text, sizeof text, "%s is not the version this port was made for", guest);
+    } else {
+        const char *err = NULL;
+        if (!void_pe64_rebase(buf, *size, mods[i].base, &err)) return buf;
+        snprintf(text, sizeof text, "%s: %s", guest, err);
+    }
+    free(buf);
+    HOST64_LOG("[load] %s (%s)\n", text, path);
+    HOST64_RECORD_STOP(text);
+    return NULL;
+}
 
 /* Returns the entry point's result, or a negative value when start-up failed (already logged). */
 static int64_t void_host64_boot(const host64_boot_t *b) {
@@ -137,16 +219,11 @@ static int64_t void_host64_boot(const host64_boot_t *b) {
     void_sched64_thread_hook = boot_on_thread;
     uint64_t exe_entry = 0;
     for (size_t i = 0; i < NMODS; i++) {                       /* map everything first: exports must exist to bind */
-        char path[1100];
-        snprintf(path, sizeof path, "%s/%s", b->images, mods[i].file);
-        FILE *f = fopen(path, "rb");
-        if (!f) { HOST64_LOG("cannot open %s\n", path); return -1; }
-        fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
-        uint8_t *buf = (uint8_t *)malloc((size_t)n);
-        if (!buf || fread(buf, 1, (size_t)n, f) != (size_t)n) { fclose(f); HOST64_LOG("cannot read %s\n", path); return -1; }
-        fclose(f);
+        size_t n;
+        uint8_t *buf = boot_image(b, i, &n);
+        if (!buf) return -1;
         const char *err = NULL;
-        if (void_pe64_map(buf, (size_t)n, mods[i].base, mods[i].imports, mods[i].nimports, mods[i].hle, 8, &pe[i], &err)) {
+        if (void_pe64_map(buf, n, mods[i].base, mods[i].imports, mods[i].nimports, mods[i].hle, 8, &pe[i], &err)) {
             HOST64_LOG("load of %s failed: %s\n", mods[i].file, err); return -1;
         }
         free(buf);
