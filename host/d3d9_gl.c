@@ -26,7 +26,6 @@ static GLuint upload_unit = 31;   /* texture uploads bind here, away from the sa
  * bind_framebuffer; a new context, a new window surface, the device's end and code that binds framebuffers of its
  * own (marking the targets dirty) forget them. */
 static GLuint bound_draw_fb = FB_UNKNOWN, bound_read_fb = FB_UNKNOWN;
-static d3d_surface *read_fbo_attached;   /* back buffer attached to read_fbo */
 /* Last constant vertex attribute value sent per slot (0: 0,0,0,1; 1: 1,1,1,1; GL starts at 0,0,0,1). */
 static int attrib_const[16];
 static void bind_framebuffer(GLenum target, GLuint framebuffer)
@@ -165,7 +164,6 @@ static void follow_window(void)
     atomic_store(&pace_restart, 1);
     raster_state_valid = 0;
     forget_framebuffers();
-    read_fbo_attached = NULL;
     eglMakeCurrent(egl_display, egl_pbuffer, egl_pbuffer, egl_context);
     if (egl_surface != EGL_NO_SURFACE) eglDestroySurface(egl_display, egl_surface);
     egl_surface = EGL_NO_SURFACE;
@@ -2186,7 +2184,6 @@ static void gl_device_destroy(void)
     if (read_fbo) glDeleteFramebuffers(1, &read_fbo);
     if (draw_fbo) glDeleteFramebuffers(1, &draw_fbo);
     fbo = read_fbo = draw_fbo = 0;
-    read_fbo_attached = NULL;
     forget_framebuffers();
     for (int i = 0; i < 4; ++i) fb_color[i] = (fb_attachment){FB_UNKNOWN, 0, 0, 0};
     fb_depth = (fb_attachment){FB_UNKNOWN, 0, 0, 0};
@@ -2377,12 +2374,11 @@ static void gl_present(d3d_device *dev)
         }
         EGLint sw = queried_w, sh = queried_h;
         d3d_surface *bb = ui_surface(dev, dev->backbuffer);
-        if (!read_fbo) { glGenFramebuffers(1, &read_fbo); glGenFramebuffers(1, &draw_fbo); read_fbo_attached = NULL; }
+        if (!read_fbo) { glGenFramebuffers(1, &read_fbo); glGenFramebuffers(1, &draw_fbo); }
         bind_framebuffer(GL_READ_FRAMEBUFFER, read_fbo);
-        if (read_fbo_attached != bb) {
-            attach(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, bb);
-            read_fbo_attached = bb;
-        }
+        /* read_fbo is shared with the in-frame blits and reads, which attach other
+         * surfaces: the back buffer has to be attached again here every frame. */
+        attach(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, bb);
         bind_framebuffer(GL_DRAW_FRAMEBUFFER, 0);
         glDisable(GL_SCISSOR_TEST);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
