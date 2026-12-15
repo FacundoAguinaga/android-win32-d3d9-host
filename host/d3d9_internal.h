@@ -132,10 +132,12 @@ void void_texture_cache_warmup(void);
 /* Guest pitch of one row (or block row) of `width` texels. */
 uint32_t d3d_format_pitch(const d3d_format *f, uint32_t width);
 uint32_t d3d_format_rows(const d3d_format *f, uint32_t height);
-/* Convert `rows` guest rows to GL layout. Returns a malloc'ed buffer (or src
- * itself when no conversion is needed) and the GL byte size. */
+/* Convert `rows` guest rows to GL layout. Returns a reused conversion buffer
+ * (or src itself when no conversion is needed) and the GL byte size; the
+ * caller hands it back with d3d_format_release once uploaded. */
 const void *d3d_format_convert(const d3d_format *f, const uint8_t *src, uint32_t width, uint32_t height,
     uint32_t pitch, void **owned, size_t *gl_size, int render_target);
+void d3d_format_release(void *owned);
 
 typedef struct d3d_device d3d_device;
 typedef struct d3d_texture d3d_texture;
@@ -219,6 +221,7 @@ typedef struct d3d_decl {
      * built without it (indexed 0) is scanned. */
     uint8_t lookup[14][16];
     int indexed;
+    uint8_t positiont;   /* declares POSITIONT: draws run the fixed-function pass-through, not the VS */
 } d3d_decl;
 void d3d_decl_index(d3d_decl *d);
 

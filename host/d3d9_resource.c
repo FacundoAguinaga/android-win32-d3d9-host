@@ -326,7 +326,7 @@ static void run_surface_upload(void *args)
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glTexSubImage2D(GL_TEXTURE_2D, 0, (GLint)a->x, (GLint)a->y, (GLsizei)a->w, (GLsizei)a->h, s->fmt->format,
         s->fmt->type, gl_data);
-    free(owned);
+    d3d_format_release(owned);
 }
 
 /* Upload rect (x0, y0, x1, y1) of guest-layout data `mem` laid out like the
@@ -660,7 +660,7 @@ static void run_texture_upload(void *args)
     GLenum e = glGetError();
     if (e) void_log("[d3d9] upload %ux%u at %u,%u level %u format %u: GL error %04X", a->w, a->h, a->x, a->y, level,
                     t->format, e);
-    free(owned);
+    d3d_format_release(owned);
     void_perf_add(VOID_PERF_TEXTURE, void_perf_now_ns() - start, size);
     if (level == 0 && (t->usage & D3DUSAGE_AUTOGENMIPMAP)) t->mips_dirty = 1;
 }
@@ -1321,6 +1321,11 @@ gva_t d3d_decl_create(d3d_device *dev, gva_t elements, uint32_t fvf)
 void d3d_decl_index(d3d_decl *d)
 {
     memset(d->lookup, 0, sizeof d->lookup);
+    d->positiont = 0;
+    for (int i = 0; i < d->count; ++i) {
+        const d3d_vertex_element *e = &d->elements[i];
+        if (e->usage == 9 && e->usage_index == 0 && e->type < 17) d->positiont = 1;
+    }
     for (int positiont = 0; positiont < 2; ++positiont)
         for (int i = 0; i < d->count; ++i) {
             const d3d_vertex_element *e = &d->elements[i];

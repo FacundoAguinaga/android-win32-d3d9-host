@@ -138,7 +138,7 @@ void d3d_format_decode(const d3d_format *f, const uint8_t *src, uint32_t width, 
     const void *gl = d3d_format_convert(f, src, width, height, pitch, &owned, &size, 0);
     d3d_gl_layout_to_rgba(f->format, f->type, gl, width * height, rgba);
     d3d_swizzle_rgba(f->swizzle, rgba, width * height);
-    free(owned);
+    d3d_format_release(owned);
 }
 
 static uint32_t unorm(float v, uint32_t max)

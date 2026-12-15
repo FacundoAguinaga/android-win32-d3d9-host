@@ -110,41 +110,43 @@ uint32_t d3d_format_rows(const d3d_format *f, uint32_t height)
 }
 
 /* -------------------------------------------------------------- blocks */
-static void rgb565(uint16_t c, uint8_t out[3])
+static inline uint32_t load_le32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static inline uint64_t load_le64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+
+static inline uint32_t rgb565_rgba(uint16_t c)
 {
     uint32_t r = (c >> 11) & 31, g = (c >> 5) & 63, b = c & 31;
-    out[0] = (uint8_t)((r << 3) | (r >> 2));
-    out[1] = (uint8_t)((g << 2) | (g >> 4));
-    out[2] = (uint8_t)((b << 3) | (b >> 2));
+    r = (r << 3) | (r >> 2);
+    g = (g << 2) | (g >> 4);
+    b = (b << 3) | (b >> 2);
+    return r | (g << 8) | (b << 16) | 0xFF000000u;
 }
 
-static void decode_color_block(const uint8_t *block, uint8_t out[16][4], int force_four)
+/* Four RGBA8 palette words (little-endian R,G,B,A) of a DXT colour block. */
+static inline void dxt_color_palette(uint16_t c0, uint16_t c1, int force_four, uint32_t pal[4])
 {
-    uint16_t c0 = (uint16_t)(block[0] | (block[1] << 8)), c1 = (uint16_t)(block[2] | (block[3] << 8));
-    uint32_t bits = (uint32_t)block[4] | ((uint32_t)block[5] << 8) | ((uint32_t)block[6] << 16) | ((uint32_t)block[7] << 24);
-    uint8_t pal[4][4];
-    rgb565(c0, pal[0]); rgb565(c1, pal[1]);
-    pal[0][3] = pal[1][3] = 255;
+    uint32_t p0 = rgb565_rgba(c0), p1 = rgb565_rgba(c1);
+    pal[0] = p0; pal[1] = p1;
     if (c0 > c1 || force_four) {
-        for (int k = 0; k < 3; ++k) {
-            pal[2][k] = (uint8_t)((2 * pal[0][k] + pal[1][k] + 1) / 3);
-            pal[3][k] = (uint8_t)((pal[0][k] + 2 * pal[1][k] + 1) / 3);
+        pal[2] = pal[3] = 0xFF000000u;
+        for (uint32_t s = 0; s < 24; s += 8) {
+            uint32_t a = (p0 >> s) & 255u, b = (p1 >> s) & 255u;
+            pal[2] |= ((2u * a + b + 1u) / 3u) << s;
+            pal[3] |= ((a + 2u * b + 1u) / 3u) << s;
         }
-        pal[2][3] = pal[3][3] = 255;
     } else {
-        for (int k = 0; k < 3; ++k) pal[2][k] = (uint8_t)((pal[0][k] + pal[1][k]) / 2);
-        pal[2][3] = 255;
-        pal[3][0] = pal[3][1] = pal[3][2] = pal[3][3] = 0;
+        pal[2] = 0xFF000000u;
+        for (uint32_t s = 0; s < 24; s += 8) {
+            uint32_t a = (p0 >> s) & 255u, b = (p1 >> s) & 255u;
+            pal[2] |= ((a + b) >> 1) << s;
+        }
+        pal[3] = 0u;
     }
-    for (int i = 0; i < 16; ++i) memcpy(out[i], pal[(bits >> (2 * i)) & 3], 4);
 }
 
-static void decode_alpha_block(const uint8_t *block, uint8_t out[16])
+static inline void dxt_alpha_palette(const uint8_t *block, uint8_t pal[8])
 {
     uint8_t a0 = block[0], a1 = block[1];
-    uint64_t bits = 0;
-    for (int i = 0; i < 6; ++i) bits |= (uint64_t)block[2 + i] << (8 * i);
-    uint8_t pal[8];
     pal[0] = a0; pal[1] = a1;
     if (a0 > a1) {
         for (int i = 1; i < 7; ++i) pal[1 + i] = (uint8_t)(((7 - i) * a0 + i * a1 + 3) / 7);
@@ -152,63 +154,134 @@ static void decode_alpha_block(const uint8_t *block, uint8_t out[16])
         for (int i = 1; i < 5; ++i) pal[1 + i] = (uint8_t)(((5 - i) * a0 + i * a1 + 2) / 5);
         pal[6] = 0; pal[7] = 255;
     }
-    for (int i = 0; i < 16; ++i) out[i] = pal[(bits >> (3 * i)) & 7];
 }
 
-static void decode_blocks(int conv, const uint8_t *src, uint32_t width, uint32_t height, uint32_t pitch,
-    uint8_t *dst, uint32_t channels)
+static inline uint64_t dxt5_alpha_bits(const uint8_t *block)
+{
+    return (uint64_t)block[2] | ((uint64_t)block[3] << 8) | ((uint64_t)block[4] << 16) |
+           ((uint64_t)block[5] << 24) | ((uint64_t)block[6] << 32) | ((uint64_t)block[7] << 40);
+}
+
+static inline void dxt_color_texels(const uint8_t *block, int force_four, uint32_t out[16])
+{
+    uint16_t c0 = (uint16_t)(block[0] | (block[1] << 8));
+    uint16_t c1 = (uint16_t)(block[2] | (block[3] << 8));
+    uint32_t bits = load_le32(block + 4);
+    uint32_t pal[4];
+    dxt_color_palette(c0, c1, force_four, pal);
+    for (int i = 0; i < 16; ++i) { out[i] = pal[bits & 3u]; bits >>= 2; }
+}
+
+/* Write the 16 RGBA8 texels of a 4x4 block at (bx, by) into a width x height image. */
+static inline void store_rgba_block(uint8_t *dst, uint32_t width, uint32_t height,
+    uint32_t bx, uint32_t by, const uint32_t px[16])
+{
+    uint32_t x = bx * 4, y = by * 4;
+    if (__builtin_expect(x + 4 <= width && y + 4 <= height, 1)) {
+        uint8_t *row = dst + ((size_t)y * width + x) * 4;
+        size_t stride = (size_t)width * 4;
+        memcpy(row, px, 16); row += stride;
+        memcpy(row, px + 4, 16); row += stride;
+        memcpy(row, px + 8, 16); row += stride;
+        memcpy(row, px + 12, 16);
+        return;
+    }
+    uint32_t cols = width - x < 4 ? width - x : 4;
+    for (uint32_t r = 0; r < 4 && y + r < height; ++r)
+        memcpy(dst + ((size_t)(y + r) * width + x) * 4, px + 4 * r, cols * 4);
+}
+
+static void decode_dxt1(const uint8_t *src, uint32_t width, uint32_t height, uint32_t pitch, uint8_t *dst)
 {
     uint32_t bw = (width + 3) / 4, bh = (height + 3) / 4;
-    uint32_t block_bytes = (conv == CONV_DXT1 || conv == CONV_ATI1) ? 8 : 16;
     for (uint32_t by = 0; by < bh; ++by) {
         const uint8_t *row = src + (size_t)by * pitch;
         for (uint32_t bx = 0; bx < bw; ++bx) {
-            const uint8_t *block = row + (size_t)bx * block_bytes;
-            uint8_t texels[16][4];
-            uint8_t alpha[16], second[16];
-            switch (conv) {
-            case CONV_DXT1:
-                decode_color_block(block, texels, 0);
-                break;
-            case CONV_DXT3:
-                decode_color_block(block + 8, texels, 1);
-                for (int i = 0; i < 16; ++i) {
-                    uint8_t nib = (uint8_t)((block[i / 2] >> (4 * (i & 1))) & 15);
-                    texels[i][3] = (uint8_t)(nib * 17);
+            uint32_t px[16];
+            dxt_color_texels(row + (size_t)bx * 8, 0, px);
+            store_rgba_block(dst, width, height, bx, by, px);
+        }
+    }
+}
+
+static void decode_dxt3(const uint8_t *src, uint32_t width, uint32_t height, uint32_t pitch, uint8_t *dst)
+{
+    uint32_t bw = (width + 3) / 4, bh = (height + 3) / 4;
+    for (uint32_t by = 0; by < bh; ++by) {
+        const uint8_t *row = src + (size_t)by * pitch;
+        for (uint32_t bx = 0; bx < bw; ++bx) {
+            const uint8_t *block = row + (size_t)bx * 16;
+            uint64_t abits = load_le64(block);
+            uint32_t px[16];
+            dxt_color_texels(block + 8, 1, px);
+            for (int i = 0; i < 16; ++i)
+                px[i] = (px[i] & 0x00FFFFFFu) | ((uint32_t)((abits >> (4 * i)) & 15u) * 17u << 24);
+            store_rgba_block(dst, width, height, bx, by, px);
+        }
+    }
+}
+
+static void decode_dxt5(const uint8_t *src, uint32_t width, uint32_t height, uint32_t pitch, uint8_t *dst)
+{
+    uint32_t bw = (width + 3) / 4, bh = (height + 3) / 4;
+    for (uint32_t by = 0; by < bh; ++by) {
+        const uint8_t *row = src + (size_t)by * pitch;
+        for (uint32_t bx = 0; bx < bw; ++bx) {
+            const uint8_t *block = row + (size_t)bx * 16;
+            uint8_t apal[8];
+            dxt_alpha_palette(block, apal);
+            uint64_t abits = dxt5_alpha_bits(block);
+            uint32_t px[16];
+            dxt_color_texels(block + 8, 1, px);
+            for (int i = 0; i < 16; ++i)
+                px[i] = (px[i] & 0x00FFFFFFu) | ((uint32_t)apal[(abits >> (3 * i)) & 7u] << 24);
+            store_rgba_block(dst, width, height, bx, by, px);
+        }
+    }
+}
+
+static inline void decode_alpha_block(const uint8_t *block, uint8_t out[16])
+{
+    uint8_t pal[8];
+    dxt_alpha_palette(block, pal);
+    uint64_t bits = dxt5_alpha_bits(block);
+    for (int i = 0; i < 16; ++i) { out[i] = pal[bits & 7u]; bits >>= 3; }
+}
+
+static void decode_ati1(const uint8_t *src, uint32_t width, uint32_t height, uint32_t pitch, uint8_t *dst)
+{
+    uint32_t bw = (width + 3) / 4, bh = (height + 3) / 4;
+    for (uint32_t by = 0; by < bh; ++by) {
+        const uint8_t *row = src + (size_t)by * pitch;
+        for (uint32_t bx = 0; bx < bw; ++bx) {
+            uint8_t a[16];
+            decode_alpha_block(row + (size_t)bx * 8, a);
+            uint32_t x = bx * 4, y = by * 4;
+            uint32_t cols = width - x < 4 ? width - x : 4;
+            for (uint32_t r = 0; r < 4 && y + r < height; ++r)
+                memcpy(dst + (size_t)(y + r) * width + x, a + 4 * r, cols);
+        }
+    }
+}
+
+static void decode_ati2(const uint8_t *src, uint32_t width, uint32_t height, uint32_t pitch, uint8_t *dst)
+{
+    uint32_t bw = (width + 3) / 4, bh = (height + 3) / 4;
+    for (uint32_t by = 0; by < bh; ++by) {
+        const uint8_t *row = src + (size_t)by * pitch;
+        for (uint32_t bx = 0; bx < bw; ++bx) {
+            const uint8_t *block = row + (size_t)bx * 16;
+            uint8_t second[16], alpha[16];
+            /* D3D9 ATI2: the first block holds the second (green) channel. */
+            decode_alpha_block(block, second);
+            decode_alpha_block(block + 8, alpha);
+            uint32_t x = bx * 4, y = by * 4;
+            for (uint32_t r = 0; r < 4 && y + r < height; ++r)
+                for (uint32_t c = 0; c < 4 && x + c < width; ++c) {
+                    uint8_t *d = dst + ((size_t)(y + r) * width + x + c) * 2;
+                    d[0] = alpha[4 * r + c];
+                    d[1] = second[4 * r + c];
                 }
-                break;
-            case CONV_DXT5:
-                decode_color_block(block + 8, texels, 1);
-                decode_alpha_block(block, alpha);
-                for (int i = 0; i < 16; ++i) texels[i][3] = alpha[i];
-                break;
-            case CONV_ATI1:
-                decode_alpha_block(block, alpha);
-                for (int i = 0; i < 16; ++i) texels[i][0] = alpha[i];
-                break;
-            case CONV_ATI2:
-                /* D3D9 ATI2: the first block holds the second (green) channel. */
-                decode_alpha_block(block, second);
-                decode_alpha_block(block + 8, alpha);
-                for (int i = 0; i < 16; ++i) { texels[i][0] = alpha[i]; texels[i][1] = second[i]; }
-                break;
-            }
-            for (uint32_t y = 0; y < 4; ++y) {
-                uint32_t py = by * 4 + y;
-                if (py >= height) break;
-                if (channels == 4) {
-                    uint32_t count = width - bx * 4;
-                    if (count > 4) count = 4;
-                    memcpy(dst + ((size_t)py * width + bx * 4) * 4, texels[y * 4], count * 4);
-                    continue;
-                }
-                for (uint32_t x = 0; x < 4; ++x) {
-                    uint32_t px = bx * 4 + x;
-                    if (px >= width) break;
-                    uint8_t *d = dst + ((size_t)py * width + px) * channels;
-                    for (uint32_t c = 0; c < channels; ++c) d[c] = texels[y * 4 + x][c];
-                }
-            }
         }
     }
 }
@@ -218,6 +291,29 @@ static uint16_t to_rgb5a1(uint16_t v, int force_alpha)
     uint16_t a = force_alpha ? 1 : (uint16_t)(v >> 15);
     return (uint16_t)(((v & 0x7FFF) << 1) | a);
 }
+
+/* The converted upload image lives here between calls: decoded textures are
+ * megabytes and a malloc/free pair per upload made the allocator map and fault
+ * pages in every streaming texture. The render thread runs one conversion at a
+ * time; callers hand the pointer back through d3d_format_release. */
+static uint8_t *convert_scratch;
+static size_t convert_scratch_cap;
+
+static void *convert_alloc(size_t size)
+{
+    if (!size) size = 1;
+    if (size > convert_scratch_cap) {
+        size_t cap = convert_scratch_cap ? convert_scratch_cap : (256u << 10);
+        while (cap < size) cap += cap >> 1;
+        uint8_t *grown = (uint8_t *)realloc(convert_scratch, cap);
+        if (!grown) void_fatal("texture conversion buffer of %zu bytes", size);
+        convert_scratch = grown;
+        convert_scratch_cap = cap;
+    }
+    return convert_scratch;
+}
+
+void d3d_format_release(void *owned) { (void)owned; }
 
 const void *d3d_format_convert(const d3d_format *f, const uint8_t *src, uint32_t width, uint32_t height,
     uint32_t pitch, void **owned, size_t *gl_size, int render_target)
@@ -230,26 +326,23 @@ const void *d3d_format_convert(const d3d_format *f, const uint8_t *src, uint32_t
     if (conv == CONV_NONE) {
         /* Tightly packed rows can upload in place; otherwise repack. */
         uint32_t row = d3d_format_pitch(f, width);
-        *gl_size = (size_t)row * d3d_format_rows(f, height);
+        uint32_t rows = d3d_format_rows(f, height);
+        *gl_size = (size_t)row * rows;
         if (row == pitch) return src;
-        uint8_t *out = (uint8_t *)malloc(*gl_size);
-        for (uint32_t y = 0; y < d3d_format_rows(f, height); ++y) memcpy(out + (size_t)y * row, src + (size_t)y * pitch, row);
+        uint8_t *out = (uint8_t *)convert_alloc(*gl_size);
+        for (uint32_t y = 0; y < rows; ++y) memcpy(out + (size_t)y * row, src + (size_t)y * pitch, row);
         *owned = out;
         return out;
     }
-    uint8_t *out = (uint8_t *)malloc(size ? size : 1);
+    uint8_t *out = (uint8_t *)convert_alloc(size);
     *owned = out;
     *gl_size = size;
     switch (conv) {
-    case CONV_DXT1: case CONV_DXT3: case CONV_DXT5:
-        decode_blocks(conv, src, width, height, pitch, out, 4);
-        break;
-    case CONV_ATI1:
-        decode_blocks(conv, src, width, height, pitch, out, 1);
-        break;
-    case CONV_ATI2:
-        decode_blocks(conv, src, width, height, pitch, out, 2);
-        break;
+    case CONV_DXT1: decode_dxt1(src, width, height, pitch, out); break;
+    case CONV_DXT3: decode_dxt3(src, width, height, pitch, out); break;
+    case CONV_DXT5: decode_dxt5(src, width, height, pitch, out); break;
+    case CONV_ATI1: decode_ati1(src, width, height, pitch, out); break;
+    case CONV_ATI2: decode_ati2(src, width, height, pitch, out); break;
     case CONV_X1R5G5B5: case CONV_A1R5G5B5:
         for (uint32_t y = 0; y < height; ++y) {
             const uint16_t *s = (const uint16_t *)(src + (size_t)y * pitch);

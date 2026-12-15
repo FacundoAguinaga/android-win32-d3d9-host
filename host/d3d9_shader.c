@@ -626,7 +626,7 @@ gva_t d3d_wrap_shader(d3d_shader *s)
 }
 
 /* ------------------------------------------------------------- programs */
-typedef struct { int type, index, count; } umap_t;
+typedef struct { int type, index, count, packed; } umap_t;
 
 typedef struct program {
     d3d_shader *vs, *ps;          /* either may be NULL: a generated fixed-function half stands in */
@@ -746,10 +746,11 @@ static void build_map(const MOJOSHADER_parseData *pd, umap_t *map, int *map_coun
         map[*map_count].type = u->type;
         map[*map_count].index = u->index;
         map[*map_count].count = count;
+        /* Packed position of the uniform's first element inside the program's array. */
+        if (u->type == MOJOSHADER_UNIFORM_FLOAT) { map[*map_count].packed = *fc; *fc += count; }
+        else if (u->type == MOJOSHADER_UNIFORM_INT) { map[*map_count].packed = *ic; *ic += count; }
+        else { map[*map_count].packed = *bc; *bc += count; }
         ++*map_count;
-        if (u->type == MOJOSHADER_UNIFORM_FLOAT) *fc += count;
-        else if (u->type == MOJOSHADER_UNIFORM_INT) *ic += count;
-        else *bc += count;
     }
 }
 
@@ -1193,57 +1194,97 @@ static program_t *link_program(d3d_shader *vs, d3d_shader *ps, uint32_t bgra_mas
     return p;
 }
 
-static void pack(const umap_t *map, int count, const float (*f)[4], const int32_t (*iv)[4], const int32_t *b,
-    float *of, int32_t *oi, int32_t *ob)
+/* Sync the program's held float uniforms with the device's register files
+ * through the uniform map and mark every packed element that changed. The
+ * copy is unconditional and the changed bit is folded in without a branch:
+ * mispredicting "unchanged" per element cost more than storing all of them. */
+static void sync_float_map(const umap_t *map, int count, const float (*src)[4], float *held,
+    uint64_t changed[4])
 {
     for (int k = 0; k < count; ++k) {
         const umap_t *m = &map[k];
-        if (m->type == MOJOSHADER_UNIFORM_FLOAT) { memcpy(of, f[m->index], 16u * (uint32_t)m->count); of += 4 * m->count; }
-        else if (m->type == MOJOSHADER_UNIFORM_INT) { memcpy(oi, iv[m->index], 16u * (uint32_t)m->count); oi += 4 * m->count; }
-        else { for (int i = 0; i < m->count; ++i) ob[i] = b[m->index + i] != 0; ob += m->count; }
+        if (m->type != MOJOSHADER_UNIFORM_FLOAT) continue;
+        const float *s = &src[m->index][0];
+        float *d = &held[4 * m->packed];
+        int base = m->packed;
+        for (int i = 0; i < m->count; ++i) {
+            uint64_t s0, s1, d0, d1;
+            memcpy(&s0, s, 8); memcpy(&s1, s + 2, 8);
+            memcpy(&d0, d, 8); memcpy(&d1, d + 2, 8);
+            memcpy(d, &s0, 8); memcpy(d + 2, &s1, 8);
+            uint64_t diff = (s0 ^ d0) | (s1 ^ d1);
+            int dst = base + i;
+            changed[dst >> 6] |= (uint64_t)(diff != 0) << (dst & 63);
+            s += 4; d += 4;
+        }
     }
 }
 
-/* Uploads the vec4 range of `fresh` that differs from what the program holds
- * (`held`, updated): a draw usually changes a matrix or two of the hundreds
- * of constants its program declares. A range that starts past element 0 goes
- * to that element's own location (GLSL ES does not promise consecutive ones);
- * when the compiler dropped that element, the whole array goes from the base. */
-static void upload_vec4(GLuint prog, const char *name, GLint base, GLint *locs, float *held, const float *fresh,
-    int count)
+static void sync_int_map(const umap_t *map, int count, const int32_t (*src)[4], int32_t *held, int *changed)
 {
-    int first = 0, last = count - 1;
-    if (count >= 16) {
-        /* Skip equal cache lines before refining the changed range. */
-        while (first + 4 <= count && !memcmp(held + 4 * first, fresh + 4 * first, 64)) first += 4;
-        while (first < count && !memcmp(held + 4 * first, fresh + 4 * first, 16)) ++first;
-        if (first == count) return;
-        while (last - first >= 4 && !memcmp(held + 4 * (last - 3), fresh + 4 * (last - 3), 64)) last -= 4;
-    } else {
-        while (first < count && !memcmp(held + 4 * first, fresh + 4 * first, 16)) ++first;
-        if (first == count) return;
+    for (int k = 0; k < count; ++k) {
+        const umap_t *m = &map[k];
+        if (m->type != MOJOSHADER_UNIFORM_INT) continue;
+        for (int i = 0; i < m->count; ++i) {
+            const int32_t *s = src[m->index + i];
+            int32_t *d = held + 4 * (m->packed + i);
+            if (memcmp(d, s, 16)) { memcpy(d, s, 16); *changed = 1; }
+        }
     }
-    while (last > first && !memcmp(held + 4 * last, fresh + 4 * last, 16)) --last;
-    memcpy(held + 4 * first, fresh + 4 * first, 16u * (uint32_t)(last - first + 1));
-    if (first && locs[first] == -2) {
+}
+
+static void sync_bool_map(const umap_t *map, int count, const int32_t *src, int32_t *held, int *changed)
+{
+    for (int k = 0; k < count; ++k) {
+        const umap_t *m = &map[k];
+        if (m->type != MOJOSHADER_UNIFORM_BOOL) continue;
+        for (int i = 0; i < m->count; ++i) {
+            int32_t v = src[m->index + i] != 0;
+            int dst = m->packed + i;
+            if (held[dst] != v) { held[dst] = v; *changed = 1; }
+        }
+    }
+}
+
+static GLint element_location(GLuint prog, const char *name, GLint *locs, int index)
+{
+    if (locs[index] == -2) {
         char element[64];
-        snprintf(element, sizeof element, "%s[%d]", name, first);
-        locs[first] = glGetUniformLocation(prog, element);
+        snprintf(element, sizeof element, "%s[%d]", name, index);
+        locs[index] = glGetUniformLocation(prog, element);
     }
-    if (!first) glUniform4fv(base, last + 1, held);
-    else if (locs[first] >= 0) glUniform4fv(locs[first], last - first + 1, held + 4 * first);
-    else glUniform4fv(base, last + 1, held);
+    return locs[index];
 }
 
-static void upload_ints(GLint loc, int32_t *held, const int32_t *fresh, int count, int vec4)
+/* Upload only the runs of changed elements of a packed vec4 uniform array.
+ * A run starting past element 0 goes to that element's own location (GLSL ES
+ * does not promise consecutive ones); when the element is not addressable the
+ * whole array goes from the base. Unchanged gaps of up to 8 elements inside a
+ * run are uploaded with it rather than costing another GL call. */
+static void upload_float_changed(GLuint prog, const char *name, GLint base, GLint *locs, const float *held,
+    int count, const uint64_t changed[4])
 {
-    size_t bytes = (size_t)count * (vec4 ? 16u : 4u);
-    if (!memcmp(held, fresh, bytes)) return;
-    memcpy(held, fresh, bytes);
-    if (vec4) glUniform4iv(loc, count, held);
-    else glUniform1iv(loc, count, held);
+    if (base < 0) return;
+    int whole = 0, i = 0;
+    while (i < count && !whole) {
+        while (i < count && !((changed[i >> 6] >> (i & 63)) & 1u)) ++i;
+        if (i >= count) break;
+        int start = i, end = i, j = i + 1;
+        for (;;) {
+            while (j < count && !((changed[j >> 6] >> (j & 63)) & 1u)) ++j;
+            if (j >= count || j - end > 8) break;
+            end = j;
+            ++j;
+        }
+        if (start == 0) glUniform4fv(base, end + 1, held);
+        else {
+            GLint loc = element_location(prog, name, locs, start);
+            if (loc >= 0) glUniform4fv(loc, end - start + 1, held + 4 * start);
+            else { glUniform4fv(base, count, held); whole = 1; }
+        }
+        i = end + 1;
+    }
 }
-
 
 void d3d_shader_upload(d3d_device *dev, float half_x, float half_y, int alpha_func, float alpha_ref, uint32_t srgb)
 {
@@ -1251,22 +1292,36 @@ void d3d_shader_upload(d3d_device *dev, float half_x, float half_y, int alpha_fu
     if (!p) return;
     if (p->uploaded_generation != d3d_constant_generation) {
         /* D3D9 limits: 256 vertex and 224 pixel float registers, 16 int and 16 bool each. */
-        static float vs_f[256 * 4 + 4], ps_f[256 * 4 + 4];
-        static int32_t vs_i[16 * 4 + 4], ps_i[16 * 4 + 4], vs_b[16 + 1], ps_b[16 + 1];
         if (p->vs_f_count > 256 || p->ps_f_count > 256 || p->vs_i_count > 16 || p->ps_i_count > 16 ||
             p->vs_b_count > 16 || p->ps_b_count > 16)
             void_fatal("shader constants beyond the D3D9 register files (%d/%d/%d, %d/%d/%d)",
                 p->vs_f_count, p->vs_i_count, p->vs_b_count, p->ps_f_count, p->ps_i_count, p->ps_b_count);
-        pack(p->vs_map, p->vs_map_count, (const float (*)[4])dev->st.vs_f, (const int32_t (*)[4])dev->st.vs_i, dev->st.vs_b, vs_f, vs_i, vs_b);
-        pack(p->ps_map, p->ps_map_count, (const float (*)[4])dev->st.ps_f, (const int32_t (*)[4])dev->st.ps_i, dev->st.ps_b, ps_f, ps_i, ps_b);
-        if (p->loc_vs_f >= 0 && p->vs_f_count)
-            upload_vec4(p->gl, "vs_uniforms_vec4", p->loc_vs_f, p->vs_f_loc, p->vs_f, vs_f, p->vs_f_count);
-        if (p->loc_vs_i >= 0 && p->vs_i_count) upload_ints(p->loc_vs_i, p->vs_i, vs_i, p->vs_i_count, 1);
-        if (p->loc_vs_b >= 0 && p->vs_b_count) upload_ints(p->loc_vs_b, p->vs_b, vs_b, p->vs_b_count, 0);
-        if (p->loc_ps_f >= 0 && p->ps_f_count)
-            upload_vec4(p->gl, "ps_uniforms_vec4", p->loc_ps_f, p->ps_f_loc, p->ps_f, ps_f, p->ps_f_count);
-        if (p->loc_ps_i >= 0 && p->ps_i_count) upload_ints(p->loc_ps_i, p->ps_i, ps_i, p->ps_i_count, 1);
-        if (p->loc_ps_b >= 0 && p->ps_b_count) upload_ints(p->loc_ps_b, p->ps_b, ps_b, p->ps_b_count, 0);
+        uint64_t changed_vs[4] = {0, 0, 0, 0}, changed_ps[4] = {0, 0, 0, 0};
+        int changed_vi = 0, changed_vb = 0, changed_pi = 0, changed_pb = 0;
+        if (p->loc_vs_f >= 0 && p->vs_f_count) {
+            sync_float_map(p->vs_map, p->vs_map_count, (const float (*)[4])dev->st.vs_f, p->vs_f, changed_vs);
+            upload_float_changed(p->gl, "vs_uniforms_vec4", p->loc_vs_f, p->vs_f_loc, p->vs_f, p->vs_f_count, changed_vs);
+        }
+        if (p->loc_vs_i >= 0 && p->vs_i_count) {
+            sync_int_map(p->vs_map, p->vs_map_count, (const int32_t (*)[4])dev->st.vs_i, p->vs_i, &changed_vi);
+            if (changed_vi) glUniform4iv(p->loc_vs_i, p->vs_i_count, p->vs_i);
+        }
+        if (p->loc_vs_b >= 0 && p->vs_b_count) {
+            sync_bool_map(p->vs_map, p->vs_map_count, dev->st.vs_b, p->vs_b, &changed_vb);
+            if (changed_vb) glUniform1iv(p->loc_vs_b, p->vs_b_count, p->vs_b);
+        }
+        if (p->loc_ps_f >= 0 && p->ps_f_count) {
+            sync_float_map(p->ps_map, p->ps_map_count, (const float (*)[4])dev->st.ps_f, p->ps_f, changed_ps);
+            upload_float_changed(p->gl, "ps_uniforms_vec4", p->loc_ps_f, p->ps_f_loc, p->ps_f, p->ps_f_count, changed_ps);
+        }
+        if (p->loc_ps_i >= 0 && p->ps_i_count) {
+            sync_int_map(p->ps_map, p->ps_map_count, (const int32_t (*)[4])dev->st.ps_i, p->ps_i, &changed_pi);
+            if (changed_pi) glUniform4iv(p->loc_ps_i, p->ps_i_count, p->ps_i);
+        }
+        if (p->loc_ps_b >= 0 && p->ps_b_count) {
+            sync_bool_map(p->ps_map, p->ps_map_count, dev->st.ps_b, p->ps_b, &changed_pb);
+            if (changed_pb) glUniform1iv(p->loc_ps_b, p->ps_b_count, p->ps_b);
+        }
         p->uploaded_generation = d3d_constant_generation;
     }
     if (p->loc_half >= 0 && (p->last_half[0] != half_x || p->last_half[1] != half_y)) {
@@ -1441,8 +1496,19 @@ int d3d_shader_bind2(d3d_device *dev, d3d_shader *vs, d3d_shader *ps, int (*bgra
     if ((vs && !shader_type_ok(vs, 0)) || (ps && !shader_type_ok(ps, 1)) || (!vs && !ps)) return 0;
     uint32_t mask = 0, ff_id = 0, ff_samplers = 0;
     GLuint ff_gl = 0;
-    for (int i = 0; vs && i < vs->parse->attribute_count && i < 16; ++i)
-        if (bgra_of(dev, vs->parse->attributes[i].usage, vs->parse->attributes[i].index)) mask |= 1u << i;
+    {
+        d3d_decl *decl = (d3d_decl *)dev->st.decl;
+        int fast = decl && decl->indexed;
+        for (int i = 0; vs && i < vs->parse->attribute_count && i < 16; ++i) {
+            int usage = vs->parse->attributes[i].usage, index = vs->parse->attributes[i].index;
+            int bgra = 0;
+            if (fast && usage >= 0 && usage <= 13 && index >= 0 && index < 16) {
+                unsigned slot = decl->lookup[usage][index];
+                bgra = slot && decl->elements[slot - 1].type == 4;
+            } else bgra = bgra_of(dev, usage, index);
+            if (bgra) mask |= 1u << i;
+        }
+    }
     /* A missing shader is replaced by the fixed-function half for the current state. */
     if (!vs) ff_gl = d3d_ff_vertex_stage(dev, ps->source, &ff_id);
     else if (!ps) ff_gl = d3d_ff_pixel_stage(dev, vs->source, &ff_id, &ff_samplers);

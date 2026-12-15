@@ -26,6 +26,9 @@ static GLuint upload_unit = 31;   /* texture uploads bind here, away from the sa
  * bind_framebuffer; a new context, a new window surface, the device's end and code that binds framebuffers of its
  * own (marking the targets dirty) forget them. */
 static GLuint bound_draw_fb = FB_UNKNOWN, bound_read_fb = FB_UNKNOWN;
+static d3d_surface *read_fbo_attached;   /* back buffer attached to read_fbo */
+/* Last constant vertex attribute value sent per slot (0: 0,0,0,1; 1: 1,1,1,1; GL starts at 0,0,0,1). */
+static int attrib_const[16];
 static void bind_framebuffer(GLenum target, GLuint framebuffer)
 {
     int draw = target != GL_READ_FRAMEBUFFER, read = target != GL_DRAW_FRAMEBUFFER;
@@ -162,6 +165,7 @@ static void follow_window(void)
     atomic_store(&pace_restart, 1);
     raster_state_valid = 0;
     forget_framebuffers();
+    read_fbo_attached = NULL;
     eglMakeCurrent(egl_display, egl_pbuffer, egl_pbuffer, egl_context);
     if (egl_surface != EGL_NO_SURFACE) eglDestroySurface(egl_display, egl_surface);
     egl_surface = EGL_NO_SURFACE;
@@ -191,6 +195,7 @@ static void follow_window(void)
 static int gl_init(void)
 {
     raster_state_valid = 0;
+    memset(attrib_const, 0, sizeof attrib_const);
     forget_framebuffers();
     if (egl_context != EGL_NO_CONTEXT) {
         if (!vao) { glGenVertexArrays(1, &vao); glBindVertexArray(vao); }
@@ -1385,13 +1390,9 @@ static int gl_draw(d3d_device *d, uint32_t primitive, uint32_t start_vertex, uin
     /* POSITIONT vertices are already transformed: D3D9 runs no vertex shader
      * for them (Wine: use_vs() is false for a position_transformed
      * declaration), only the fixed-function pass-through. */
-    if (vs) {
-        d3d_decl *decl = (d3d_decl *)d->st.decl;
-        for (int i = 0; decl && i < decl->count; ++i)
-            if (decl->elements[i].usage == 9 && decl->elements[i].usage_index == 0 && decl->elements[i].type < 17) {
-                vs = NULL;
-                break;
-            }
+    {
+        const d3d_decl *decl = (const d3d_decl *)d->st.decl;
+        if (vs && decl && decl->positiont) vs = NULL;
     }
     d3d_gl_bind_targets(d);
     d3d_gl_apply_state(d);
@@ -1564,8 +1565,12 @@ static int gl_draw(d3d_device *d, uint32_t primitive, uint32_t start_vertex, uin
     for (int i = 0; i < attr_count; ++i) {
         int s = bind_stream[i];
         if (s < 0 || !(bound & (1u << (unsigned)s))) {
-            if (attr_usage[i] == 10) glVertexAttrib4f((GLuint)i, 1, 1, 1, 1);
-            else glVertexAttrib4f((GLuint)i, 0, 0, 0, 1);
+            int v = attr_usage[i] == 10 ? 1 : 0;
+            if (attrib_const[i] != v) {
+                if (v) glVertexAttrib4f((GLuint)i, 1, 1, 1, 1);
+                else glVertexAttrib4f((GLuint)i, 0, 0, 0, 1);
+                attrib_const[i] = v;
+            }
             continue;
         }
         GLuint divisor = (instances && (d->st.stream_freq[s] & 0x80000000u)) ? 1u : 0u;
@@ -2172,6 +2177,7 @@ void d3d_request_frame_dump(void) { dump_requested = 1; }
 static void gl_device_destroy(void)
 {
     raster_state_valid = 0;
+    memset(attrib_const, 0, sizeof attrib_const);
     glUseProgram(0);
     d3d_shader_reset();
     d3d_ff_reset();
@@ -2180,6 +2186,7 @@ static void gl_device_destroy(void)
     if (read_fbo) glDeleteFramebuffers(1, &read_fbo);
     if (draw_fbo) glDeleteFramebuffers(1, &draw_fbo);
     fbo = read_fbo = draw_fbo = 0;
+    read_fbo_attached = NULL;
     forget_framebuffers();
     for (int i = 0; i < 4; ++i) fb_color[i] = (fb_attachment){FB_UNKNOWN, 0, 0, 0};
     fb_depth = (fb_attachment){FB_UNKNOWN, 0, 0, 0};
@@ -2361,13 +2368,21 @@ static void gl_present(d3d_device *dev)
     }
     if (window_mode) follow_window();
     if (window_mode && egl_surface != EGL_NO_SURFACE) {
-        EGLint sw = 0, sh = 0;
-        eglQuerySurface(egl_display, egl_surface, EGL_WIDTH, &sw);
-        eglQuerySurface(egl_display, egl_surface, EGL_HEIGHT, &sh);
+        static EGLint queried_w, queried_h;
+        static EGLSurface queried_surface = EGL_NO_SURFACE;
+        if (queried_surface != egl_surface) {
+            eglQuerySurface(egl_display, egl_surface, EGL_WIDTH, &queried_w);
+            eglQuerySurface(egl_display, egl_surface, EGL_HEIGHT, &queried_h);
+            queried_surface = egl_surface;
+        }
+        EGLint sw = queried_w, sh = queried_h;
         d3d_surface *bb = ui_surface(dev, dev->backbuffer);
-        if (!read_fbo) { glGenFramebuffers(1, &read_fbo); glGenFramebuffers(1, &draw_fbo); }
+        if (!read_fbo) { glGenFramebuffers(1, &read_fbo); glGenFramebuffers(1, &draw_fbo); read_fbo_attached = NULL; }
         bind_framebuffer(GL_READ_FRAMEBUFFER, read_fbo);
-        attach(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, bb);
+        if (read_fbo_attached != bb) {
+            attach(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, bb);
+            read_fbo_attached = bb;
+        }
         bind_framebuffer(GL_DRAW_FRAMEBUFFER, 0);
         glDisable(GL_SCISSOR_TEST);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
