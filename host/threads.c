@@ -1184,6 +1184,124 @@ WINAPI_EXPORT(K32, SetEvent, 1) { return void_event_op(ARG(0), 1); }
 WINAPI_EXPORT(K32, ResetEvent, 1) { return void_event_op(ARG(0), 0); }
 WINAPI_EXPORT(K32, PulseEvent, 1) { return void_event_op(ARG(0), 2); }
 
+/* Waitable timers: FMOD's WASAPI output paces its mixer thread with one
+ * (CreateWaitableTimerA trapped as unimplemented). VOID_OBJ_TIMER already
+ * waits like an event; a detached thread per arming signals the object at
+ * each due time. State lives in a static pool, re-armed by generation, so
+ * a timer thread never dereferences a closed handle's object. */
+typedef struct {
+    void_object *object;
+    volatile int active;
+    volatile uint32_t generation;
+    int64_t first_delay_100ns, period_100ns;
+    uint32_t completion, completion_arg;
+} wtimer_t;
+static wtimer_t wtimer_pool[16];
+
+static void *wtimer_thread(void *arg)
+{
+    wtimer_t *t = (wtimer_t *)arg;
+    uint32_t generation = t->generation;
+    int64_t period = t->period_100ns, delay = t->first_delay_100ns;
+    struct timespec next;
+    clock_gettime(CLOCK_MONOTONIC, &next);
+    for (;;) {
+        next.tv_sec += (time_t)(delay / 10000000);
+        next.tv_nsec += (long)((delay % 10000000) * 100);
+        while (next.tv_nsec >= 1000000000L) { next.tv_nsec -= 1000000000L; next.tv_sec++; }
+        while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL) == EINTR) {}
+        if (!t->active || generation != t->generation) return NULL;
+        if (t->object) void_object_signal(t->object);
+        if (t->completion) {
+            void_machine_enter();
+            uint32_t args[2] = { t->completion_arg, 0 };
+            void_call_guest(t->completion, 2, args, 1);
+            void_machine_leave();
+        }
+        if (!period) return NULL;
+        delay = period;
+    }
+}
+
+static wtimer_t *wtimer_slot(uint32_t handle)
+{
+    void_object *o = void_handle_get(handle, VOID_OBJ_TIMER);
+    if (!o) return NULL;
+    for (uint32_t i = 0; i < 16; ++i)
+        if (wtimer_pool[i].object == o) return &wtimer_pool[i];
+    return NULL;
+}
+
+static uint32_t wtimer_create_api(int manual_reset)
+{
+    for (uint32_t i = 0; i < 16; ++i) {
+        wtimer_t *t = &wtimer_pool[i];
+        if (t->object) continue;
+        void_object *o = void_object_new(VOID_OBJ_TIMER, 0);
+        if (!o) return 0;
+        o->manual_reset = manual_reset ? 1 : 0;
+        t->object = o;
+        t->active = 0;
+        t->generation++;
+        t->completion = 0;
+        uint32_t handle = void_handle_new(o);
+        void_log("[timer] CreateWaitableTimer manual=%d handle=%08X", manual_reset, handle);
+        return handle;
+    }
+    void_set_last_error(ERROR_NOT_ENOUGH_MEMORY_);
+    return 0;
+}
+WINAPI_EXPORT(K32, CreateWaitableTimerA, 3) { return wtimer_create_api(ARG(1) != 0); }
+WINAPI_EXPORT(K32, CreateWaitableTimerW, 3) { return wtimer_create_api(ARG(1) != 0); }
+
+WINAPI_EXPORT(K32, SetWaitableTimer, 6)
+{
+    wtimer_t *t = wtimer_slot(ARG(0));
+    if (!t) { void_set_last_error(ERROR_INVALID_HANDLE_); return 0; }
+    t->generation++;                 /* retire any thread from a previous arming */
+    t->active = 0;
+    if (!ARG(1)) return 1;           /* no due time: cancel (with no completion routine) */
+    if (!void_vm_readable(ARG(1), 8)) { void_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    int64_t due = (int64_t)MEM64(ARG(1));
+    int64_t delay;
+    if (due < 0) {
+        delay = -due;                /* relative, in 100 ns units */
+    } else {
+        struct timespec now;
+        clock_gettime(CLOCK_REALTIME, &now);
+        int64_t filetime_now = ((int64_t)now.tv_sec + 11644473600LL) * 10000000LL + now.tv_nsec / 100;
+        delay = due - filetime_now;
+        if (delay < 0) delay = 0;
+    }
+    t->first_delay_100ns = delay;
+    t->period_100ns = (int64_t)ARG(2) * 10000;
+    t->completion = ARG(3);
+    t->completion_arg = ARG(4);
+    t->active = 1;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 8u << 20);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_create(&(pthread_t){0}, &attr, wtimer_thread, t);
+    pthread_attr_destroy(&attr);
+    void_log("[timer] SetWaitableTimer handle=%08X first=%lldms period=%dms completion=%08X",
+             ARG(0), (long long)(delay / 10000), (int)ARG(2), ARG(3));
+    return 1;
+}
+
+WINAPI_EXPORT(K32, CancelWaitableTimer, 1)
+{
+    wtimer_t *t = wtimer_slot(ARG(0));
+    if (!t) { void_set_last_error(ERROR_INVALID_HANDLE_); return 0; }
+    t->generation++;
+    t->active = 0;
+    pthread_mutex_lock(&wait_lock);
+    t->object->signaled = 0;
+    pthread_mutex_unlock(&wait_lock);
+    return 1;
+}
+
+
 static uint32_t create_mutex(int initial_owner)
 {
     void_object *o = void_object_new(VOID_OBJ_MUTEX, 0);

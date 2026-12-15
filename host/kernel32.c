@@ -1116,7 +1116,7 @@ WINAPI_EXPORT(K32, GetStartupInfoW, 1) { startup_info(ARG(0)); return 0; }
 WINAPI_EXPORT(K32, SetHandleCount, 1) { return ARG(0); }
 
 /* ---------------------------------------------------------- system info */
-WINAPI_EXPORT(K32, GetVersion, 0) { return 0x23F00206u; }   /* 6.2 build 9200 */
+WINAPI_EXPORT(K32, GetVersion, 0) { return PORT_WINDOWS_VERSION; }
 static uint32_t get_version_ex(int wide)
 {
     uint32_t out = ARG(0), base_size = wide ? 276 : 148;

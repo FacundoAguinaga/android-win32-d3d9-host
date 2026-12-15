@@ -12,6 +12,18 @@
 
 #include "recomp_types.h"
 #include "port_game.h"   /* the game this host runs (android/game) */
+/* The Windows version the guest sees (GetVersion/GetVersionEx), as MMmmBBBB.
+ * port_game.h may define PORT_WINDOWS_VERSION (Asylum: 5.1 build 2600, so its
+ * statically linked FMOD Ex takes a path other than WASAPI's endpoint probing);
+ * the default is the Windows 8 build the host has always reported. */
+#ifndef PORT_WINDOWS_VERSION
+#define PORT_WINDOWS_VERSION 0x23F00206u
+#endif
+/* port_game.h sets this when its guest FMOD/FMOD-like audio asks for the
+ * MMDeviceEnumerator that mmdevice.c answers (system.c CoCreateInstance). */
+#ifndef PORT_WASAPI_ENUMERATOR
+#define PORT_WASAPI_ENUMERATOR 0
+#endif
 #include <stdarg.h>
 #include <stdbool.h>
 #include <pthread.h>
@@ -179,6 +191,8 @@ void_fn void_dispatch_find(uint32_t va);
 /* A synthetic VA bound to a host function (imports, COM methods). */
 uint32_t void_thunk(void_fn fn, const char *name);
 const char *void_thunk_name(uint32_t va);
+/* core.c: the thunk slot whose shim is running on this thread (a gated import call). */
+extern __thread uint32_t g_gate_thunk;
 void void_thunk_stats(uint32_t frames);   /* VOID_COUNT_THUNKS=1: busiest host calls per frame */
 
 /* ------------------------------------------------------------ shims */
@@ -244,6 +258,8 @@ const char *void_module_path(uint32_t handle);
 void void_modules_detach_all(uint32_t reserved);
 uint32_t void_module_exe_base(void);
 void void_module_prepare_call(uint32_t va);
+/* pe_resources.c: the data of a module's resource (RT_* type, name), and its size. */
+uint32_t void_resource_find(uint32_t module, uint32_t type, uint32_t name, uint32_t *size);
 
 /* ------------------------------------------------------------- handles */
 enum void_object_kind {
@@ -310,6 +326,8 @@ void void_window_client_size(uint32_t hwnd, int *w, int *h);
 int void_android_display_size(int *w, int *h);
 int void_android_render_ready(void);
 uint64_t void_audio_pause_state(void); /* Low bit paused, upper bits lifecycle generation. */
+/* android_main.c: an audio source hands 48 kHz, 16-bit stereo frames to the sink. */
+void void_audio_output(const int16_t *frames, uint32_t count);
 uint32_t void_send_message(uint32_t hwnd, uint32_t msg, uint32_t wparam, uint32_t lparam);
 void void_post_message(uint32_t hwnd, uint32_t msg, uint32_t wparam, uint32_t lparam);
 

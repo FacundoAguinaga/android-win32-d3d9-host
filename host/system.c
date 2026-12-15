@@ -592,6 +592,16 @@ WINAPI_EXPORT(OLE, CoInitialize, 1) { return S_OK_; }
 WINAPI_EXPORT(OLE, CoInitializeEx, 2) { return S_OK_; }
 WINAPI_EXPORT(OLE, CoUninitialize, 0) { return 0; }
 WINAPI_EXPORT(OLE, CoFreeUnusedLibraries, 0) { return 0; }
+WINAPI_EXPORT(OLE, PropVariantClear, 1)
+{
+    uint32_t value = ARG(0);
+    if (!value || !void_vm_readable(value, 16)) return 0x80070057u;   /* E_INVALIDARG */
+    uint16_t type = MEM16(value);
+    /* VT_LPSTR / VT_LPWSTR: the string came from the process heap (mmdevice.c). */
+    if ((type == 30 || type == 31) && MEM32(value + 8)) void_heap_free(void_process_heap(), MEM32(value + 8));
+    memset(GPTR(value), 0, 16);
+    return 0;
+}
 WINAPI_EXPORT(OLE, CoTaskMemAlloc, 1) { return void_heap_alloc(void_process_heap(), ARG(0) ? ARG(0) : 1, 0); }
 WINAPI_EXPORT(OLE, CoTaskMemFree, 1) { if (ARG(0)) void_heap_free(void_process_heap(), ARG(0)); return 0; }
 
@@ -613,6 +623,25 @@ WINAPI_EXPORT(OLE, CoCreateInstance, 5)
         void_log("[void] CoCreateInstance(%s, iid %s): DirectSound = %08X", clsid, iid, result);
         return result;
     }
+#if PORT_WASAPI_ENUMERATOR
+    /* The MMDeviceEnumerator FMOD's WASAPI output asks for (mmdevice.c).
+     * VOID_NO_WASAPI=1 hides it again (class not registered) so FMOD falls
+     * back to DirectSound, the Arkham City path. */
+    {
+        extern uint32_t void_wasapi_create(uint32_t iid, uint32_t out);
+        extern int void_wasapi_is_enumerator(uint32_t clsid);
+        if (void_wasapi_is_enumerator(ARG(0)) && getenv("VOID_NO_WASAPI") && !strcmp(getenv("VOID_NO_WASAPI"), "1")) {
+            void_log("[void] CoCreateInstance(%s, iid %s): MMDeviceEnumerator hidden by VOID_NO_WASAPI", clsid, iid);
+            if (ARG(4)) MEM32(ARG(4)) = 0;
+            return REGDB_E_CLASSNOTREG_;
+        }
+        if (void_wasapi_is_enumerator(ARG(0))) {
+            uint32_t result = void_wasapi_create(ARG(3), ARG(4));
+            void_log("[void] CoCreateInstance(%s, iid %s): MMDeviceEnumerator = %08X", clsid, iid, result);
+            return result;
+        }
+    }
+#endif
     void_log("[void] CoCreateInstance(%s, iid %s) from %08X: class not registered", clsid, iid, g_cur_func);
     if (ARG(4)) MEM32(ARG(4)) = 0;
     return REGDB_E_CLASSNOTREG_;

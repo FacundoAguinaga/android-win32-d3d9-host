@@ -17,6 +17,7 @@ static inline int thunk_gate_stats_on(void)
 }
 static inline void thunk_gate_call(uint32_t i)
 {
+    g_gate_thunk = i;   /* names the import if the shim traps */
     if (__builtin_expect(thunk_gate_stats_on(), 0)) {
         __atomic_fetch_add(&thunk_gate_calls[i], 1u, __ATOMIC_RELAXED);
         uint64_t held = void_lock_held_ns(), waited = void_lock_wait_ns();

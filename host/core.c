@@ -561,6 +561,9 @@ static uint32_t thunk_count;
  * a thunk's address) around the shim. The gates are compile-time functions, one per thunk slot. */
 int void_host_gate_enter(void);
 void void_host_gate_leave(int taken);
+/* The thunk slot whose shim is running on this thread: a trap through a gate
+ * names its import even when the indirect-call trace has no entry. */
+__thread uint32_t g_gate_thunk;
 #include "thunk_gates.inc"
 /* The busiest shims since the last report (all gates' calls, then the top 12 by name). */
 void void_thunk_gate_report(void);
@@ -817,6 +820,22 @@ void void_dump_state(const char *why)
     void_log("[void] ===== state dump: %s =====", why ? why : "");
     void_log("[void] cur=%08X EAX=%08X ECX=%08X EDX=%08X EBX=%08X ESP=%08X EBP=%08X ESI=%08X EDI=%08X FS=%08X",
         g_cur_func, g_eax, g_ecx, g_edx, g_ebx, g_esp, g_ebp, g_esi, g_edi, g_fs_base);
+    /* A register or stack slot holding a synthetic import VA names the import a trap came through. */
+    {
+        static const char *const names[8] = { "EAX", "ECX", "EDX", "EBX", "ESP", "EBP", "ESI", "EDI" };
+        uint32_t values[8] = { g_eax, g_ecx, g_edx, g_ebx, g_esp, g_ebp, g_esi, g_edi };
+        for (int i = 0; i < 8; ++i) {
+            const char *import = void_thunk_name(values[i]);
+            if (import) void_log("[void] %s=%08X holds import %s", names[i], values[i], import);
+        }
+        if (void_vm_readable(g_esp, 128)) {
+            for (uint32_t i = 0; i < 32; ++i) {
+                uint32_t value = MEM32(g_esp + 4u * i);
+                const char *import = void_thunk_name(value);
+                if (import) void_log("[void] stack+%u=%08X holds import %s", 4u * i, value, import);
+            }
+        }
+    }
     void_log("[void] x87 top=%d cw=%04X st0=%g st1=%g flags k=%u a=%08X b=%08X cf=%u",
         RECOMP_FP_TOP_GET(), g_fpu_cw, g_st[0], g_st[1], g_flag_k, g_flag_a, g_flag_b, g_flag_cf);
     if (void_vm_readable(g_esp, 64)) {

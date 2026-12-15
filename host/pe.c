@@ -197,6 +197,8 @@ static void missing_import(void)
 {
     uint32_t va = g_icall_trace[(g_icall_trace_idx - 1) & (ICALL_TRACE_SIZE - 1)];
     const char *name = void_thunk_name(va);
+    /* Gated shim calls record their slot, not the indirect-call trace. */
+    if (!name) name = void_thunk_name(GUEST_THUNK_BASE + 16u * g_gate_thunk);
     void_log("[void] unimplemented import %s called from %08X", name ? name : "?", g_cur_func);
     void_lift_trap(va, "unimplemented import");
 }
